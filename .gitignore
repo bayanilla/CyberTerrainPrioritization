@@ -1,0 +1,28 @@
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
+.pnpm-store/
+ctp.log
+server.log
+ctp_runs/
+ctp_out/
+demo/*_output/
+# separate git repository (github.com/bayanilla/vulnpath)
+vulnpath/
+# Docker
+dist/
+ctp-out/
+/data/
+.env
+# Local branding and settings (set for testing; never commit)
+.ctp/
+**/.ctp/
+branding.json
+
+# coverage (pip install -r requirements-dev.txt)
+.coverage
+.coverage.*
+coverage-html/
+htmlcov/
+.hypothesis/
