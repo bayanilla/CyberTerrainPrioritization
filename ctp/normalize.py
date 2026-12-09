@@ -68,8 +68,11 @@ def _sensor(fmt: str) -> str:
 def load(paths: list[str], overrides: dict[str, str] | None = None, *,
          workdir: str | None = None, skew_seconds: float | None = DEFAULT_SKEW_SECONDS,
          batch_size: int = DEFAULT_BATCH, budget: resources.Budget | None = None,
-         on_file: Callable[[ParseStats], None] | None = None) -> Dataset:
-    """overrides maps a file path or basename to a format name.
+         on_file: Callable[[ParseStats], None] | None = None,
+         labels: dict[str, str] | None = None) -> Dataset:
+    """overrides maps a file path or basename to a format name. ``labels`` maps a file's path to
+    the name it is reported under and stored as each record's ``source`` (a file from a bundle,
+    ``outer.zip!logs/conn.log``, see bundle.py); other files go by their basename.
 
     Files are parsed in parallel worker processes (see ``parse_workers``). Records stream from
     each parser in batches: flows go to Parquet under ``workdir`` and are de-duplicated with
@@ -80,7 +83,7 @@ def load(paths: list[str], overrides: dict[str, str] | None = None, *,
     overrides = overrides or {}
     store = Store(workdir, budget=budget)
     try:
-        return _load(store, paths, overrides, skew_seconds, batch_size, on_file)
+        return _load(store, paths, overrides, skew_seconds, batch_size, on_file, labels or {})
     except Exception as exc:
         store.close()
         friendly = None if isinstance(exc, resources.ResourceError) else resources.explain(exc, store.budget)
@@ -94,15 +97,16 @@ def load(paths: list[str], overrides: dict[str, str] | None = None, *,
 PARALLEL_MIN_BYTES = 64 * 1024 * 1024
 
 
-def _load(store, paths, overrides, skew_seconds, batch_size, on_file=None) -> Dataset:
+def _load(store, paths, overrides, skew_seconds, batch_size, on_file=None, labels=None) -> Dataset:
     ds = Dataset(store=store)
     jobs = []
+    labels = labels or {}
     for fid, path in enumerate(paths):
-        name = os.path.basename(path)
+        name = labels.get(path) or os.path.basename(path)
         fmt = overrides.get(path) or overrides.get(name) or detect(path)
         if fmt not in FORMATS:
             raise UserError(f"{name}: unknown format '{fmt}' (choose from {', '.join(FORMATS)})")
-        jobs.append((fid, path, fmt, store.dir, batch_size))
+        jobs.append((fid, path, fmt, store.dir, batch_size) + ((name,) if path in labels else ()))
     raw_findings: list[Finding] = []
     threats: dict[tuple, ThreatEvent] = {}
     counts = {"zeek_events": 0, "ot_events": 0, "cloud_events": 0}
@@ -217,8 +221,8 @@ def parse_file(job):
     """Parse one input file (in a worker process or the main one). Flows and Zeek/OT events are
     written to Parquet in the run's working directory; findings and IPS/IDS alerts, which are
     small, are returned. Returns (stats, findings, alerts, event counts, fatal error or None)."""
-    fid, path, fmt, workdir, batch_size = job
-    name = os.path.basename(path)
+    fid, path, fmt, workdir, batch_size = job[:5]
+    name = job[5] if len(job) > 5 else os.path.basename(path)     # a bundle member's source label
     kind, parser = FORMATS[fmt]
     sensor = _sensor(fmt)
     stats = ParseStats(file=name, fmt=fmt)

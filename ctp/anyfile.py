@@ -265,10 +265,10 @@ def _open_decompressor(kind: str, fh):
 
 # -- pieces -----------------------------------------------------------------------------------------
 
-def pieces(path: str, budget: Budget) -> Generator[Piece, None, None]:
+def pieces(path: str, budget: Budget, name: str | None = None) -> Generator[Piece, None, None]:
     """The pieces of text in the file at ``path``, read lazily: take each piece's blocks before
-    asking for the next piece."""
-    name = os.path.basename(path)
+    asking for the next piece. ``name`` is the file's name in the report (default: its basename)."""
+    name = name or os.path.basename(path)
     try:
         with open(path, "rb") as fh:
             head = fh.read(HEAD)

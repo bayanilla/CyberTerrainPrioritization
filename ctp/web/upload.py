@@ -331,9 +331,33 @@ def _analyze_in_background(req, case_id: str, run_id: str, files: list[str], cfg
         run(files, os.path.join(root, "out"), cfg, workdir=root, report=report, progress=progress)
 
     jobs.submit(case_id, lambda: jobs.run_for_case(data_dir, case_id, run_id, analyze,
-                                                   lambda: shutil.rmtree(root, ignore_errors=True)))
+                                                   lambda: drop_run_keep_uploads(root)))
     req.app.last_report = {}
     req.redirect(f"/cases/{case_id}/")
+
+
+def drop_run_keep_uploads(root: str) -> None:
+    """Clean up after a case analysis that failed: its output and working files go, but files
+    uploaded into the case (``in/``) stay, since the case lists them as evidence for Add data."""
+    uploads = os.path.join(root, "in")
+    if not os.path.isdir(uploads):
+        shutil.rmtree(root, ignore_errors=True)
+        return
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        if name == "in":
+            continue
+        path = os.path.join(root, name)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 def analyze_upload(req):
