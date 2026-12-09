@@ -82,6 +82,14 @@ class CloudEvent(ZeekEvent):
     (parsers/cloudtrail.py lists them)."""
 
 
+@dataclass(slots=True)
+class HostEvent(ZeekEvent):
+    """A line or record from a Linux host's own logs (parsers/linux.py): ``stream`` is ``syslog``
+    (every line), ``auth`` (a login, sudo, su or account change pulled out of a line) or ``audit``
+    (one Linux audit record; ``uid`` is its event id node:seconds.millis:serial). ``src_ip`` is the
+    client address when the record names one."""
+
+
 @dataclass
 class Finding:
     """One vulnerability on one host/port, as reported by the scanner."""

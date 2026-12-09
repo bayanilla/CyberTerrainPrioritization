@@ -157,11 +157,11 @@ def _is_capture(path: str, overrides: dict[str, str]) -> bool:
 def _run(ds, archive_paths, outdir, cfg, article_previews, article_preview_cache, networks=(), report=None,
          tell=lambda event: None, sweep_files=(), found: bundle.Bundle | None = None):
     from . import f5admin
-    if not ds.flows and not ds.threats and not ds.cloud_events and not f5admin.present(ds.zeek_events) \
-            and not (archive_paths and cfg.ioc_text_sweep and sweep_files):
+    if (not ds.flows and not ds.threats and not ds.cloud_events and not f5admin.present(ds.zeek_events)
+            and not ds.host_events and not (archive_paths and cfg.ioc_text_sweep and sweep_files)):
         raise UserError("No network telemetry was provided (or none could be parsed). "
                          "Add Zeek conn.log, Palo Alto traffic/threat logs, IDS alerts, a flow CSV, "
-                         "AWS CloudTrail or F5 BIG-IP logs." + (_bundle_problems(found) if found else ""))
+                         "AWS CloudTrail, F5 BIG-IP or Linux host logs." + (_bundle_problems(found) if found else ""))
     archive, archive_stats = read_archives(archive_paths)
     ds.stats.extend(archive_stats)
     res = correlate(ds, cfg)
@@ -170,6 +170,11 @@ def _run(ds, archive_paths, outdir, cfg, article_previews, article_preview_cache
         res["cloud"] = cloudtrail.analyze(ds.cloud_events, cfg.internal_nets,
                                           {h["host"] for h in res["hosts"]}, ds.flow_store())
         # with CloudTrail only, explore.py draws identities and resources in place of hosts
+    if ds.host_events:
+        from . import linuxlogs
+        summary = linuxlogs.build(ds, res)        # tables for normalized/, linked to hosts and flows
+        if summary:
+            res["linux_logs"] = summary
     res["attack"] = attack.summarize(res)          # ATT&CK techniques seen, CloudTrail's included
     res["report"] = report or runname.clean("", "")
     if networks:

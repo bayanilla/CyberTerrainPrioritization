@@ -54,6 +54,7 @@ Folder path, Browse, upload, or command line
 | `ctp/model.sql`, `sqlfile.py` | The correlator's named SQL queries in one file, and the loader for them |
 | `ctp/resources.py` | DuckDB memory, thread and spill sizing; one-job-at-a-time slot; limit-hit messages |
 | `ctp/parsers/cloudtrail.py`, `cloudtrail.py` | AWS CloudTrail: reading S3, JSON and console exports into `cloud_events`; the risky-call rules, callers tied to hosts and flow logs, the Explorer's AWS account node and the CloudTrail-only identity view, the report section |
+| `ctp/parsers/linux.py`, `linux_syscalls.py`, `linuxlogs.py`, `linux_logs_guide.md` | Linux syslog, journal and audit logs: reading lines and audit records into `host_events`; login/sudo/su/account events; the `normalized/linux_*.parquet` tables, their links to hosts and flows, the column guide and the report section |
 | `ctp/correlate.py` | Exposure, blast radius, indicator grading, scoring weights and coverage |
 | `ctp/netmap.py` | Optional network map parsing and on-prem/cloud labeling |
 | `ctp/scanners.py` | Scanner detection from traffic, the optional `known_scanners.csv`, the one-way sensor check |

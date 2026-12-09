@@ -2164,6 +2164,138 @@
         "table"
       ]
     },
+    "linux_logs": {
+      "type": "object",
+      "properties": {
+        "tables": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "host_ip": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "linked_by": {
+                "type": "string"
+              },
+              "logins": {
+                "type": "integer"
+              },
+              "failed_logins": {
+                "type": "integer"
+              },
+              "sudo_commands": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "host",
+              "host_ip",
+              "linked_by",
+              "logins",
+              "failed_logins",
+              "sudo_commands"
+            ]
+          }
+        },
+        "logins": {
+          "type": "integer"
+        },
+        "failed_logins": {
+          "type": "integer"
+        },
+        "logins_matched_to_flows": {
+          "type": "integer"
+        },
+        "time_assumed_lines": {
+          "type": "integer"
+        },
+        "password_guessing": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "client_ip": {
+                "type": "string"
+              },
+              "failures": {
+                "type": "integer"
+              },
+              "successful_logins": {
+                "type": "integer"
+              },
+              "hosts": {
+                "type": "string"
+              },
+              "users": {
+                "type": "string"
+              },
+              "first": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "last": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "client_ip",
+              "failures",
+              "successful_logins",
+              "hosts",
+              "users",
+              "first",
+              "last"
+            ]
+          }
+        }
+      },
+      "required": [
+        "tables",
+        "files",
+        "hosts",
+        "logins",
+        "failed_logins",
+        "logins_matched_to_flows",
+        "time_assumed_lines",
+        "password_guessing"
+      ]
+    },
     "attack": {
       "type": "object",
       "additionalProperties": {

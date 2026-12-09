@@ -192,6 +192,9 @@ def _telemetry_report(res: dict, technical: bool) -> str:
     if res.get("f5_admin"):
         from .f5admin import markdown_section as admin_section
         report += "\n" + admin_section(res["f5_admin"], technical)
+    if technical and res.get("linux_logs"):
+        from .linuxlogs import markdown_section as linux_section
+        report += "\n" + linux_section(res["linux_logs"])
     return report
 
 
@@ -536,6 +539,9 @@ def technical_report(res: dict) -> str:
     if res.get("f5_admin"):
         from .f5admin import markdown_section as admin_section
         report += "\n" + admin_section(res["f5_admin"], True)
+    if res.get("linux_logs"):
+        from .linuxlogs import markdown_section as linux_section
+        report += "\n" + linux_section(res["linux_logs"])
     return report
 
 
@@ -900,6 +906,9 @@ def write_all(res: dict, ds, outdir: str, copies: bool = True) -> dict[str, str]
                     rec.update(protocol=e.protocol, operation=e.operation, direction=e.direction)
                 fh.write(json.dumps(rec, default=str, ensure_ascii=False) + "\n")
         paths["normalized/" + name] = p
+    if res.get("linux_logs"):
+        from . import linuxlogs
+        paths.update(linuxlogs.write(ds, outdir))       # always written: the only parsed copy of those logs
     return paths
 
 
