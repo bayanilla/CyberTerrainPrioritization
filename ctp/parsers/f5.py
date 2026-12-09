@@ -42,8 +42,11 @@ Formats and the documents each was read from (all read 2026-12-05 or 2026-12-09)
   reference, and are worth checking against a real /var/log/ltm.
 
 A "Field-List" or "User-Defined" storage format has the columns the administrator chose and no
-names; such a file goes to the general reader (parsers/generic.py). Management-plane logs (sshd,
-httpd, audit) name no destination address and are not read as connections.
+names; such a file goes to the general reader (parsers/generic.py).
+
+Management-plane logs (/var/log/audit and /var/log/secure: configuration changes, tmsh commands,
+administrator sign-ins) are not connections: parsers/f5_admin.py reads them into ``f5_admin``
+events, and ctp/f5admin.py writes them out as the ``normalized/f5_admin`` table.
 
 F5 logs carry byte counts only in LTM request logging and APM; elsewhere an accepted event is
 recorded as an allowed session and a drop, reject or block as a denied one.
@@ -55,6 +58,7 @@ import json
 import re
 
 from ..schema import Flow, ParseStats, ThreatEvent, ZeekEvent
+from . import f5_admin
 from ._util import clean_ip, clean_port, clean_proto, count, open_text
 from .juniper import syslog_time, unwrap
 from .layout import stamp
@@ -110,11 +114,13 @@ def looks_like(head: str) -> bool:
     lines = [ln for ln in head.splitlines() if ln.strip()][:50]
     if not lines:
         return False
+    if f5_admin.STRONG.search(head):
+        return True                 # a BIG-IP /var/log/audit or /var/log/secure, whatever else is in it
     kv = sum(1 for ln in lines if any(k in ln for k in _KV_MARKS))
     csvish = sum(1 for ln in lines if (_CONTEXT.search(ln) and ln.count('","') >= 8) or _dos_cells(ln))
     ts = sum(1 for ln in lines if (m := _TS.search(ln)) and m.group(1) in TS_CATEGORIES + ("AVR", "syslog"))
     marked = sum(1 for ln in lines if _LINE_MARKS.search(ln))
-    text = sum(1 for ln in lines if _TEXT_MARKS.search(ln))
+    text = sum(1 for ln in lines if _TEXT_MARKS.search(ln) or f5_admin.wants(ln))
     if text and text >= max(1, len(lines) * 0.2):
         return True                 # /var/log/ltm and /var/log/apm carry many other messages between these
     return max(kv + marked, csvish, ts) >= max(1, len(lines) * 0.5)
@@ -454,8 +460,24 @@ class _Text:
             self.stats.drop("F5 DNS log line not understood")
 
 
+def _admin(line: str, stats: ParseStats):
+    fields, ts = f5_admin.read(line)
+    if fields is None:
+        stats.drop("F5 system message (not a connection)")
+        return
+    if ts is None:
+        stats.note("some events had no time (kept, untimed)")
+    stats.note("BIG-IP sign-ins, configuration changes and tmsh commands are kept as administrator activity "
+               "(normalized/f5_admin.parquet), not as connections")
+    yield ZeekEvent(ts=ts, stream=f5_admin.STREAM, uid=fields.get("transaction") or "",
+                    src_ip=clean_ip(fields.get("client_ip")) or None, dst_ip=None, fields=fields)
+
+
 def parse(path: str, stats: ParseStats):
     text = _Text(stats)
+    with open_text(path) as fh:
+        # a /var/log/secure from a BIG-IP: its plain sshd lines are read too, from the first line on
+        admin_file = any(f5_admin.wants(ln) for ln in fh.read(65536).splitlines())
     with open_text(path) as fh:
         for line in fh:
             if not line.strip():
@@ -472,6 +494,9 @@ def parse(path: str, stats: ParseStats):
                 continue
             if not json_doc and (cells := _dos_cells(line)):
                 yield from _dos_csv(cells, line, stats)
+                continue
+            if not json_doc and (f5_admin.wants(line) or (admin_file and f5_admin.SSHD.search(line))):
+                yield from _admin(line, stats)
                 continue
             if not json_doc and _TEXT_MARKS.search(line):
                 yield from text.read(line)

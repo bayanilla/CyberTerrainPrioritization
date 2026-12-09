@@ -189,6 +189,9 @@ def _telemetry_report(res: dict, technical: bool) -> str:
     if res.get("cloud"):
         from .cloudtrail import markdown_section as cloud_section
         report += "\n" + cloud_section(res["cloud"], technical)
+    if res.get("f5_admin"):
+        from .f5admin import markdown_section as admin_section
+        report += "\n" + admin_section(res["f5_admin"], technical)
     return report
 
 
@@ -327,6 +330,9 @@ def executive_summary(res: dict) -> str:
     if res.get("cloud"):
         from .cloudtrail import markdown_section as cloud_section
         report += "\n" + cloud_section(res["cloud"], False)
+    if res.get("f5_admin"):
+        from .f5admin import markdown_section as admin_section
+        report += "\n" + admin_section(res["f5_admin"], False)
     return report
 
 
@@ -527,6 +533,9 @@ def technical_report(res: dict) -> str:
     if res.get("cloud"):
         from .cloudtrail import markdown_section as cloud_section
         report += "\n" + cloud_section(res["cloud"], True)
+    if res.get("f5_admin"):
+        from .f5admin import markdown_section as admin_section
+        report += "\n" + admin_section(res["f5_admin"], True)
     return report
 
 

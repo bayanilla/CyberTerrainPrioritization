@@ -108,6 +108,16 @@ CLOUD_FLAG = obj({"rule": STR, "title": STR, "severity": STR, "technique": STR, 
                   "error": STR, "detail": STR, "event_id": STR, "user_agent": STR, "count": INT})
 CLOUD_WHO = obj({"events": INT, "denied": INT, "flagged": INT, "severity": STR, "first": opt(STR), "last": opt(STR),
                  "ips": PAIRS, "identities": PAIRS, "keys": PAIRS, "calls": PAIRS})
+F5_ADMIN = obj({   # BIG-IP sign-ins, changes and commands (ctp/f5admin.py), only when such logs were read
+    "events": INT, "by_type": counts(), "window": arr(opt(STR)), "devices": arr(STR),
+    "users": arr(obj({"user": STR, "events": INT, "failed_logins": INT, "changes": INT})),
+    "addresses": arr(obj({"ip": STR, "events": INT, "inside": BOOL, "failed_logins": INT, "logins": INT})),
+    "changes": INT, "flagged": INT,
+    "rules": {"type": "object", "additionalProperties": obj({"title": STR, "severity": STR, "technique": STR,
+                                                              "count": INT})},
+    "leads": arr(obj({"event_id": INT, "ts": opt(STR), "host": STR, "event_type": STR, "user": STR, "client_ip": STR,
+                      "interface": STR, "what": STR, "severity": STR, "reasons": arr(STR), "nearest_alert": STR})),
+    "table": STR})
 CLOUD = obj({   # AWS CloudTrail (ctp/cloudtrail.py), only when CloudTrail was read
     "events": INT, "denied": INT, "service_calls": INT, "window": arr(opt(STR)), "accounts": arr(STR),
     "regions": PAIRS, "services": PAIRS, "rule_counts": counts(), "rules": {"type": "object"},
@@ -146,6 +156,7 @@ SCHEMA = {
                              "with_findings": INT, "p1": INT})),
         "article_briefs": {"type": "object"},
         "cloud": CLOUD,
+        "f5_admin": F5_ADMIN,
         # MITRE ATT&CK technique ID -> name, hosts and count (ctp/attack.py)
         "attack": {"type": "object", "additionalProperties": obj({"name": STR, "hosts": arr(STR), "count": INT})},
     }),

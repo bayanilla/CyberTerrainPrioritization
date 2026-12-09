@@ -1963,6 +1963,207 @@
         "note"
       ]
     },
+    "f5_admin": {
+      "type": "object",
+      "properties": {
+        "events": {
+          "type": "integer"
+        },
+        "by_type": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "window": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "devices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "users": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "user": {
+                "type": "string"
+              },
+              "events": {
+                "type": "integer"
+              },
+              "failed_logins": {
+                "type": "integer"
+              },
+              "changes": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "user",
+              "events",
+              "failed_logins",
+              "changes"
+            ]
+          }
+        },
+        "addresses": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "ip": {
+                "type": "string"
+              },
+              "events": {
+                "type": "integer"
+              },
+              "inside": {
+                "type": "boolean"
+              },
+              "failed_logins": {
+                "type": "integer"
+              },
+              "logins": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "ip",
+              "events",
+              "inside",
+              "failed_logins",
+              "logins"
+            ]
+          }
+        },
+        "changes": {
+          "type": "integer"
+        },
+        "flagged": {
+          "type": "integer"
+        },
+        "rules": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "severity": {
+                "type": "string"
+              },
+              "technique": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "title",
+              "severity",
+              "technique",
+              "count"
+            ]
+          }
+        },
+        "leads": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "event_id": {
+                "type": "integer"
+              },
+              "ts": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "host": {
+                "type": "string"
+              },
+              "event_type": {
+                "type": "string"
+              },
+              "user": {
+                "type": "string"
+              },
+              "client_ip": {
+                "type": "string"
+              },
+              "interface": {
+                "type": "string"
+              },
+              "what": {
+                "type": "string"
+              },
+              "severity": {
+                "type": "string"
+              },
+              "reasons": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "nearest_alert": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "event_id",
+              "ts",
+              "host",
+              "event_type",
+              "user",
+              "client_ip",
+              "interface",
+              "what",
+              "severity",
+              "reasons",
+              "nearest_alert"
+            ]
+          }
+        },
+        "table": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "events",
+        "by_type",
+        "window",
+        "devices",
+        "users",
+        "addresses",
+        "changes",
+        "flagged",
+        "rules",
+        "leads",
+        "table"
+      ]
+    },
     "attack": {
       "type": "object",
       "additionalProperties": {
