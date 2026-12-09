@@ -149,7 +149,7 @@ def _telemetry_report(res: dict, technical: bool) -> str:
         for item in res["inputs"]:
             lines.append(f"| {_c(item['file'])} | {_c(item['format'])} | {item['read']} | "
                          f"{item['kept']} | {_c('; '.join(item['notes']))} |")
-        lines += _layout_lines(res)
+        lines += _layout_lines(res) + _bundle_lines(res)
         lines += ["", "## Observed hosts", "", "| Host | Inbound sessions | Outbound sessions |",
                   "|---|---:|---:|"]
         for host in res["hosts"]:
@@ -330,6 +330,30 @@ def executive_summary(res: dict) -> str:
     return report
 
 
+def _bundle_lines(res: dict) -> list[str]:
+    """ZIP/TAR bundles: what was read from each, and every entry skipped, with its archive path."""
+    found = res.get("bundles") or {}
+    archives = found.get("archives") or []
+    if not archives:
+        return []
+    lim = found.get("limits") or {}
+    out = ["", "### ZIP and TAR bundles", "",
+           "Bundles were unpacked into a temporary folder (deleted after the run) and their files read as if "
+           "loose; each file is named by its path inside the bundle, archives inside archives joined by `!`. "
+           f"Limits for the run: {lim.get('depth', '?')} levels of archives, {lim.get('members', 0):,} entries, "
+           f"{lim.get('bytes', 0):,} bytes unpacked.", "",
+           "| Bundle | Files read | Entries skipped |", "|---|---|---|"]
+    for a in archives:
+        out.append(f"| {_c(a['file'])} | {a['files_read']} | {a['skipped']} |")
+    skipped = [e for a in archives for e in a["entries"] if e["status"] == "skipped"]
+    if skipped:
+        out += ["", "| Skipped entry | Reason |", "|---|---|"]
+        out += [f"| {_c(e['source'])} | {_c(e['reason'])} |" for e in skipped]
+    if not any(a["files_read"] for a in archives):
+        out += ["", "**No file could be read from the bundles.** Unpack them to check what they hold."]
+    return out
+
+
 def _layout_lines(res: dict) -> list[str]:
     """Files no named reader knew: how their columns were read, and which of those were a guess."""
     rows = [i for i in res["inputs"] if isinstance(i.get("layout"), dict)]
@@ -363,7 +387,7 @@ def technical_report(res: dict) -> str:
     for i in res["inputs"]:
         dropped = ", ".join(f"{n} {k}" for k, n in i["dropped"].items()) or "0"
         L.append(f"| {_c(i['file'])} | {i['format']} | {i['read']} | {i['kept']} | {_c(dropped)} | {_c('; '.join(i['notes']))} |")
-    L += _layout_lines(res)
+    L += _layout_lines(res) + _bundle_lines(res)
     L += ["", f"Exact duplicate sessions removed: {s['duplicate_flows_removed']}. "
               f"Sessions seen by two sensors counted once: {s.get('cross_sensor_duplicates_removed', 0)}. "
               f"Duplicate findings merged across scans: {s['duplicate_findings_merged']}. "

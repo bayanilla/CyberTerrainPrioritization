@@ -572,13 +572,16 @@ def _sweep_piece(m: "Matcher", piece, v4: set, v6: set, internal, entry: dict, b
     return stop
 
 
-def sweep_files(m: "Matcher", paths: list[str], internal=lambda host: False) -> list[dict]:
+def sweep_files(m: "Matcher", paths: list[str], internal=lambda host: False,
+                labels: dict[str, str] | None = None) -> list[dict]:
     """Every address written anywhere in the input files, whatever their format and whether a reader
     understood them or not (``anyfile``: text, compressed files, archives, Office documents, Parquet,
     and the text in binary files), compared with the list's IP indicators. Each hit is counted once
     per line (row, paragraph or string), labelled with the file it was in; the other addresses on
     that line that are scanned or observed hosts become its related hosts, and so do internal
-    addresses (``internal``) on that line. Returns what was read, per file, for the report."""
+    addresses (``internal``) on that line. ``labels`` names files unpacked from a bundle by their
+    archive path (bundle.py); the bundle itself is not passed, so no hit is counted twice.
+    Returns what was read, per file, for the report."""
     from . import anyfile
     from .parsers._util import gz_limit
     v4 = {v for (k, v) in m.archive if k == "ip" and ":" not in v}
@@ -586,13 +589,15 @@ def sweep_files(m: "Matcher", paths: list[str], internal=lambda host: False) -> 
     done: list[dict] = []
     if not v4 and not v6:
         return done
+    labels = labels or {}
     for path in paths:
+        shown = labels.get(path) or os.path.basename(path)
         try:
             budget = anyfile.Budget(gz_limit(path))
         except OSError as exc:
-            done.append({"file": os.path.basename(path), "skipped": f"could not be opened ({_why(exc)})"})
+            done.append({"file": shown, "skipped": f"could not be opened ({_why(exc)})"})
             continue
-        gen = anyfile.pieces(path, budget)
+        gen = anyfile.pieces(path, budget, shown)
         try:
             for piece in gen:
                 entry: dict = {"file": piece.name}
@@ -604,9 +609,9 @@ def sweep_files(m: "Matcher", paths: list[str], internal=lambda host: False) -> 
                 elif _sweep_piece(m, piece, v4, v6, internal, entry, budget):
                     break
         except anyfile.TooBig as exc:   # found while opening the next file inside
-            done.append({"file": os.path.basename(path), "skipped": f"stopped early: {exc}"})
+            done.append({"file": shown, "skipped": f"stopped early: {exc}"})
         except Exception as exc:        # a damaged archive: what was read so far stays
-            done.append({"file": os.path.basename(path), "skipped": f"stopped early: {_why(exc)}"})
+            done.append({"file": shown, "skipped": f"stopped early: {_why(exc)}"})
         finally:
             gen.close()
     return done
@@ -614,7 +619,7 @@ def sweep_files(m: "Matcher", paths: list[str], internal=lambda host: False) -> 
 
 def match_archive(ds, archive: dict, observed_hosts: set[str] | None = None,
                   files: list[str] | None = None, sweep: list | None = None,
-                  internal=lambda host: False) -> list[dict]:
+                  internal=lambda host: False, labels: dict[str, str] | None = None) -> list[dict]:
     """Exact matches in normalized traffic, findings, and named Zeek fields; with ``files``, also
     every address written in those files' text (``sweep`` collects what was read, per file)."""
     m = Matcher(archive, set(ds.scanned_hosts) or (observed_hosts or set()))
@@ -626,7 +631,7 @@ def match_archive(ds, archive: dict, observed_hosts: set[str] | None = None,
     for event in ds.zeek_events:
         m.event(event.stream, event.src_ip, event.dst_ip, event.fields)
     if files:
-        read = sweep_files(m, files, internal)
+        read = sweep_files(m, files, internal, labels)
         if sweep is not None:
             sweep.extend(read)
     return m.matches()

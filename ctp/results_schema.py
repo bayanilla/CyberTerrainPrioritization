@@ -136,6 +136,11 @@ SCHEMA = {
         "ioc_archive": obj({"files": arr(STR), "indicators": INT, "matches": INT},
                            {"text_sweep": arr(obj({"file": STR}, {"lines": INT, "bytes": INT, "hits": INT,
                                                                    "unit": STR, "skipped": STR, "note": STR}))}),
+        # ZIP/TAR bundles unpacked for the run (bundle.py): every entry read or skipped, by archive path
+        "bundles": obj({"limits": obj({"depth": INT, "members": INT, "bytes": INT}),
+                        "archives": arr(obj({"file": STR, "kind": STR, "files_read": INT, "skipped": INT,
+                                             "entries": arr(obj({"source": STR, "status": STR},
+                                                                {"reason": STR, "archive": BOOL}))}))}),
         "network_map": arr(obj({"cidr": STR, "name": STR, "type": STR, "cloud": BOOL})),
         "networks": arr(obj({"name": STR, "type": STR, "cloud": BOOL, "ranges": arr(STR), "scanned": INT,
                              "with_findings": INT, "p1": INT})),

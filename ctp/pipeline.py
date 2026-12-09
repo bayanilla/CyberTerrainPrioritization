@@ -8,7 +8,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 
-from . import attack, netmap, pcap, resources, runname, scanners
+from . import attack, bundle, netmap, pcap, resources, runname, scanners
 from .correlate import Config, correlate
 from .errors import UserError
 from .ioc_archive import is_archive, match_archive, read_archives
@@ -35,10 +35,25 @@ def run(paths: list[str], outdir: str, cfg: Config | None = None,
 
     ``progress``, if given, is told where the run is: {"stage": "read"} once the analysis slot is
     held, {"stage": "file", "file", "format", "kept"} as each input file is read, then
-    {"stage": "correlate"} and {"stage": "report"} (the web page's progress for a case)."""
+    {"stage": "correlate"} and {"stage": "report"} (the web page's progress for a case).
+
+    ZIP and TAR bundles among ``paths`` (archives inside them too) are unpacked first into a
+    private temporary folder under ``workdir`` and their files read as if they were loose
+    (bundle.py); the folder is deleted when the run ends, however it ends."""
     cfg = cfg or Config()
-    tell = progress or (lambda event: None)
     check_internal_nets(cfg.internal_nets)           # a typo here would otherwise fail after loading
+    chosen = {os.path.realpath(path) for path in cfg.ioc_lists}
+    base = workdir or os.environ.get("CTP_WORKDIR") or None
+    # one heavy analysis at a time (CTP_MAX_JOBS); unpacking bundles is part of it
+    with resources.job_slot(), bundle.expand(paths, base, keep={p for p in paths if os.path.realpath(p) in chosen}) as found:
+        return _run_inputs(found.files, outdir, cfg, overrides, article_previews, article_preview_cache,
+                           workdir, report, progress, found)
+
+
+def _run_inputs(paths, outdir, cfg, overrides, article_previews, article_preview_cache, workdir, report,
+                progress, found: bundle.Bundle):
+    tell = progress or (lambda event: None)
+    labels = found.labels
     if offline():
         article_previews = False
     map_files = [path for path in paths if netmap.is_map_file(path)] + ([cfg.network_map] if cfg.network_map else [])
@@ -55,41 +70,42 @@ def run(paths: list[str], outdir: str, cfg: Config | None = None,
     archive_paths = [path for path in paths if os.path.realpath(path) in chosen or is_archive(path)]
     overrides = overrides or {}
     captures = [path for path in paths if path not in archive_paths and _is_capture(path, overrides)]
-    with resources.job_slot():               # one heavy analysis at a time (CTP_MAX_JOBS)
-        tell({"stage": "read"})
-        budget = resources.plan(workdir=workdir)
-        for warning in budget.warnings:
-            print(f"warning: {warning}", file=sys.stderr)
-        print(budget.describe(), file=sys.stderr)
-        zeek_dir = None
-        try:
-            capture_logs, capture_stats = [], []
-            if captures:
-                base = workdir or os.environ.get("CTP_WORKDIR") or None
-                if base:
-                    os.makedirs(base, exist_ok=True)
-                zeek_dir = tempfile.mkdtemp(prefix="ctp-pcap-", dir=base)
-                capture_logs, capture_stats = pcap.convert(captures, zeek_dir)
-            inputs = [path for path in paths if path not in archive_paths and path not in captures]
-            ds = load(inputs + capture_logs, overrides,
-                      workdir=workdir, skew_seconds=cfg.dedup_skew_seconds, budget=budget,
-                      on_file=lambda s: tell({"stage": "file", "file": s.file, "format": s.fmt, "kept": s.kept}))
-            ds.stats[:0] = capture_stats
-        finally:
-            if zeek_dir:
-                shutil.rmtree(zeek_dir, ignore_errors=True)
-        try:
-            tell({"stage": "correlate"})
-            return _run(ds, archive_paths, outdir, cfg, article_previews, article_preview_cache, networks,
-                        runname.clean(*((report or {}).get(k) for k in ("name", "description", "network"))),
-                        tell, sweep_files=[p for p in paths if p not in archive_paths and os.path.isfile(p)])
-        except Exception as exc:
-            friendly = resources.explain(exc, budget)
-            if friendly is not None:
-                raise friendly from exc
-            raise
-        finally:
-            ds.close()
+    tell({"stage": "read"})
+    budget = resources.plan(workdir=workdir)
+    for warning in budget.warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    print(budget.describe(), file=sys.stderr)
+    zeek_dir = None
+    try:
+        capture_logs, capture_stats = [], []
+        if captures:
+            base = workdir or os.environ.get("CTP_WORKDIR") or None
+            if base:
+                os.makedirs(base, exist_ok=True)
+            zeek_dir = tempfile.mkdtemp(prefix="ctp-pcap-", dir=base)
+            capture_logs, capture_stats = pcap.convert(captures, zeek_dir)
+        inputs = [path for path in paths if path not in archive_paths and path not in captures]
+        ds = load(inputs + capture_logs, overrides,
+                  workdir=workdir, skew_seconds=cfg.dedup_skew_seconds, budget=budget,
+                  on_file=lambda s: tell({"stage": "file", "file": s.file, "format": s.fmt, "kept": s.kept}),
+                  labels=labels)
+        ds.stats[:0] = capture_stats
+    finally:
+        if zeek_dir:
+            shutil.rmtree(zeek_dir, ignore_errors=True)
+    try:
+        tell({"stage": "correlate"})
+        return _run(ds, archive_paths, outdir, cfg, article_previews, article_preview_cache, networks,
+                    runname.clean(*((report or {}).get(k) for k in ("name", "description", "network"))),
+                    tell, sweep_files=[p for p in paths if p not in archive_paths and os.path.isfile(p)],
+                    found=found)
+    except Exception as exc:
+        friendly = resources.explain(exc, budget)
+        if friendly is not None:
+            raise friendly from exc
+        raise
+    finally:
+        ds.close()
 
 
 PREVIEW_CACHE = "article_previews.json"
@@ -139,11 +155,11 @@ def _is_capture(path: str, overrides: dict[str, str]) -> bool:
 
 
 def _run(ds, archive_paths, outdir, cfg, article_previews, article_preview_cache, networks=(), report=None,
-         tell=lambda event: None, sweep_files=()):
+         tell=lambda event: None, sweep_files=(), found: bundle.Bundle | None = None):
     if not ds.flows and not ds.threats and not ds.cloud_events and not (archive_paths and cfg.ioc_text_sweep and sweep_files):
         raise UserError("No network telemetry was provided (or none could be parsed). "
                          "Add Zeek conn.log, Palo Alto traffic/threat logs, IDS alerts, a flow CSV "
-                         "or AWS CloudTrail logs.")
+                         "or AWS CloudTrail logs." + (_bundle_problems(found) if found else ""))
     archive, archive_stats = read_archives(archive_paths)
     ds.stats.extend(archive_stats)
     res = correlate(ds, cfg)
@@ -160,7 +176,7 @@ def _run(ds, archive_paths, outdir, cfg, article_previews, article_preview_cache
         swept: list[dict] = []
         res["ioc_matches"] = match_archive(ds, archive, {h["host"] for h in res["hosts"]},
                                            files=list(sweep_files) if cfg.ioc_text_sweep else None, sweep=swept,
-                                           internal=_internal(cfg.internal_nets))
+                                           internal=_internal(cfg.internal_nets), labels=found.labels if found else None)
         if article_previews:
             from .article_preview import add_previews, read_preview_cache
             cached = read_preview_cache(article_preview_cache) if article_preview_cache else None
@@ -169,9 +185,27 @@ def _run(ds, archive_paths, outdir, cfg, article_previews, article_preview_cache
                               "indicators": len(archive), "matches": len(res["ioc_matches"])}
         if swept:
             res["ioc_archive"]["text_sweep"] = swept
+    if found and found.archives:
+        res["bundles"] = found.summary()
     res["config"]["normalized_copies"] = cfg.normalized_copies
     tell({"stage": "report"})
     return res, write_all(res, ds, outdir, copies=cfg.normalized_copies)
+
+
+def _bundle_problems(found: bundle.Bundle, most: int = 8) -> str:
+    """What went wrong inside the ZIP/TAR bundles, for the "nothing could be read" message."""
+    if not found.archives:
+        return ""
+    skipped = [e for a in found.archives for e in a["entries"] if e["status"] == "skipped"]
+    read = sum(a["files_read"] for a in found.archives)
+    text = (f" {len(found.archives)} ZIP/TAR bundle(s) were opened: {read} file(s) inside were read but none "
+            "held telemetry a reader understood" if read else
+            f" Nothing could be read from the {len(found.archives)} ZIP/TAR bundle(s)")
+    if skipped:
+        text += "; skipped: " + "; ".join(f"{e['source']} ({e['reason']})" for e in skipped[:most])
+        if len(skipped) > most:
+            text += f"; and {len(skipped) - most} more"
+    return text + ". Unpack the bundle to check its contents, or raise the CTP_ARCHIVE_MAX_* limits if a limit was hit."
 
 
 def _internal(nets):

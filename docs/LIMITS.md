@@ -7,6 +7,7 @@ Numeric bounds in one place. Each row names where the value is set; change it th
 | Upload size | 1,024 MB | per upload; `serve --max-upload-mb` | `ctp/web/server.py` |
 | Upload chunk | 64 KB | uploads stream to disk in chunks | `ctp/multipart.py` |
 | `.gz` expansion | 200× | of compressed size, minimum 256 MB; `CTP_MAX_GZ_BYTES` | `ctp/parsers/_util.py` |
+| ZIP/TAR bundles | 4 levels, 10,000 entries, 16 GiB | archives inside archives (the outermost counts as 1); entries read across all bundles in a run (archives inside and folders count); bytes actually unpacked across the run (declared sizes are not trusted). An entry over a limit is skipped and listed in the technical report and results.json; `CTP_ARCHIVE_MAX_DEPTH`, `CTP_ARCHIVE_MAX_MEMBERS`, `CTP_ARCHIVE_MAX_BYTES` change them | `ctp/bundle.py` |
 | IOC check of every file | 200×, 4 deep, 10,000 files | what one input file may expand to (the `.gz` allowance, over all its archives and compression), layers of archives, and files read inside it; a zip inside another file is read in memory up to 256 MB | `ctp/anyfile.py` |
 | IOC hit lines | 200,000 | matching lines per file read for related hosts (the rest are counted) | `ctp/ioc_archive.py` |
 | Parser batch | 100,000 | records per Parquet batch | `ctp/store.py` |

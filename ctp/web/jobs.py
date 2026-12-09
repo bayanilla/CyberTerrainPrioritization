@@ -17,6 +17,7 @@ from collections.abc import Callable
 
 from .. import cases, resources
 from ..errors import UserError
+from ..bundle import is_bundle
 from ..ioc_archive import is_archive
 from ..parsers import detect
 
@@ -32,7 +33,7 @@ LABELS = {"zeek": "Zeek logs", "filebeat_zeek": "Zeek logs (Elastic/Filebeat)", 
           "cisco": "Cisco ASA / FTD logs",
           "f5": "F5 BIG-IP logs",
           "nessus": "Nessus scan", "nessus_csv": "Nessus scan (CSV)", "pcap": "Packet captures",
-          "ioc": "IOC list", "other": "Other files"}
+          "ioc": "IOC list", "archive": "ZIP/TAR bundles", "other": "Other files"}
 
 
 def active(case_id: str) -> bool:
@@ -91,6 +92,8 @@ def sources(files: list[str], iocs=()) -> list[dict]:
     for path in files:
         if path in iocs or is_archive(path):
             fmt = "ioc"
+        elif len(files) <= DETECT_LIMIT and is_bundle(path):
+            fmt = "archive"            # unpacked when the run starts; its files are counted as read
         elif len(files) > DETECT_LIMIT:
             fmt = "other"
         else:
