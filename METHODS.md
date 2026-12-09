@@ -37,6 +37,7 @@ skipped. Zeek and Palo Alto files can be plain or `.gz`.
 | Telemetry | AWS VPC Flow Logs (plain or `.gz`, Parquet) | With a header line in any field order, the default version 2 format with no header, CloudWatch exports (`@message` CSV, NDJSON, export-to-S3 lines), Athena CSV, and local Parquet files. AWS logs each direction separately, per interface and capture window; the records of one session are joined (an idle gap over 15 minutes starts a new one) so a reply is not read as a new session and the reply's bytes count as received. The client is the side sending SYN (`tcp-flags`), else the side not on the service port. A session is completed when an accepted reply was logged (SYN-ACK, or more than one reply packet); a reply that is only a reset is *refused by the host*. Files with only one direction keep the old reading (ACCEPT = completed). `pkt-srcaddr`/`pkt-dstaddr` are preferred, so NAT gateway and EKS pod traffic keeps its real endpoints. `NODATA`/`SKIPDATA` records are counted. A custom format with no header line cannot be read. |
 | Cloud API calls | AWS CloudTrail (S3 delivery `.json.gz` with a `Records` array, a JSON array, JSON lines, one pretty-printed event, or the console's CSV download) | Read into its own table (`normalized/cloud_events`), not into sessions. Fields follow the CloudTrail record contents reference (eventVersion 1.11, read 2026-12-03): `eventTime`, `sourceIPAddress` (an address, a service name such as `ec2.amazonaws.com`, or `AWS Internal`), `userIdentity` (every documented type; Identity Center users by `onBehalfOf.userId`; a mistyped sign-in name AWS hides shows as *name hidden by AWS*), `accessKeyId`, `eventSource`, `eventName`, `awsRegion`, `userAgent`, `errorCode`, `vpcEndpointId`, and a short copy of the request and response. See [AWS CloudTrail](#aws-cloudtrail). |
 | Telemetry | Microsoft Defender for Endpoint (`DeviceNetworkEvents`, `DeviceNetworkInfo`; plain or `.gz`) | Defender portal and Sentinel/Log Analytics CSV (`TimeGenerated [UTC]` headers too), JSON arrays, NDJSON, Graph `runHuntingQuery` results and streaming API records (`{"records": [{"category": "AdvancedHunting-…", "properties": {…}}]}`). Direction follows the ActionType as Microsoft's own Sentinel parser reads it (ASIM `ASimNetworkSessionMicrosoft365Defender` 0.4.1): `ConnectionSuccess`, `ConnectionFailed`, `ConnectionRequest` are the device connecting out; `InboundConnectionAccepted` and `ConnectionAttempt` are the remote side connecting in; `ConnectionFound` has no direction, so the side on the well-known port is taken as the server. Failed and attempted connections are *not completed*. Rows of one connection (same device, protocol, endpoints and ports) within 2 minutes are joined, keeping the outcome. `ListeningConnectionCreated` (a port opened for listening) and `*ConnectionInspected` (Defender's protocol signals, which describe a connection already logged) are kept as host context, not sessions. Loopback connections are dropped. Defender logs no byte counts. `DeviceNetworkInfo` names the device behind each address. Built to Microsoft's documentation as read on 2026-12-03: DeviceNetworkEvents (updated 2026-06-22), DeviceNetworkInfo (2025-06-11), streaming API (2026-08-08), Log Analytics table reference (2026-07-27), Graph runHuntingQuery (2026-08-18). |
+| Host logs | Linux syslog files, `journalctl -o json`, Linux `audit.log` (plain or `.gz`) | Read into their own tables (`normalized/linux_*.parquet`), not into sessions or alerts. See [Linux host logs](#linux-host-logs). |
 | Telemetry | Generic flow CSV / TSV / space-delimited | nfdump CSV, SIEM exports. Columns are matched by common names (`src_ip`, `sa`, `srcaddr`, ...). |
 | Telemetry + alerts + context | Zeek logs shipped by Filebeat / Elastic Agent: Kibana Discover CSV or NDJSON (`elasticdump`, `_search` hits, Filebeat file output), plain or `.gz` | Rows with `event.dataset: zeek.*` are turned back into Zeek records; other modules' rows are skipped. See below. |
 | Packets | `.pcap` / `.pcapng` (plain or `.gz`) | Converted with Zeek, then read as Zeek logs. See below. |
@@ -158,6 +159,46 @@ networks in the Explorer (dashed ring and label on the subnet, a badge on each h
 network filter appears above the host list. Reports add a Networks table and each host's network.
 The file is not read as telemetry; a malformed line stops the run with its line number. Without
 the file, output is unchanged.
+
+### Linux host logs
+
+Syslog files, journal exports and the Linux audit log describe what happened on a host, not
+network sessions, so they go to their own tables in `normalized/` and change no score. The column
+guide written with every run (`normalized/LINUX_LOGS.md`, kept in `ctp/linux_logs_guide.md`) says
+what each column means.
+
+- **Detection.** A file is a Linux syslog file when at least 80% of its first lines carry a syslog
+  header (traditional `Dec  9 10:00:01 host prog[pid]:`, RFC 3339 `2026-12-09T10:00:01.123+00:00 host
+  prog[pid]:`, or RFC 5424 / RFC 3164 with `<PRI>`) and either its name is a Linux log name
+  (`messages`, `syslog`, `auth.log`, `secure`, `kern.log`, ..., rotated or `.gz`) or most lines come
+  from Linux programs (sshd, sudo, systemd, kernel, ...). Every other reader is tried first; firewall
+  key=value lines sent over syslog and F5 BIG-IP management lines are left to their readers.
+  `audit.log` is recognised by its `type=... msg=audit(...)` records.
+- **Time.** Traditional syslog time has no year and no zone: the year is the file's modification
+  year (stepping over New Year inside the file), the zone UTC; `CTP_LOG_YEAR` and `CTP_LOG_TZ` change
+  them, and such rows are marked `time_assumed`. Audit times are epoch seconds, journal times epoch
+  microseconds, both exact.
+- **Logins and privilege use.** sshd (also `sshd-session` and `sshd-auth`, the process names since
+  OpenSSH 9.8 and 10.0), sudo, su/runuser, Linux-PAM (`pam_unix` sessions and authentication
+  failures), systemd-logind, login and the shadow-utils account tools give one `linux_auth` row each,
+  read from the message formats in the programs' own sources and manuals as of 2026-12-09: OpenSSH
+  portable 10.6p2 (`auth.c`, `packet.c`, `sshd.c`, `sshd-session.c`), sudoers(5) "Event logging" for
+  sudo 1.9.18, util-linux `su-common.c`, shadow-utils 4.21, Linux-PAM 1.7.4.
+- **Audit events.** Every record keeps all its fields; untrusted text that auditd hex-encoded is
+  decoded (the fields the audit field dictionary marks *encoded*, EXECVE arguments, PROCTITLE),
+  the text inside user-space records' `msg='...'` is read as fields, and ENRICHED logs' resolved
+  names (after the 0x1D separator, auditd.conf(5)) are kept. Records with the same node, time and
+  serial make one event, joined in DuckDB, with the command line from EXECVE, else PROCTITLE.
+  System call numbers are named from the kernel's x86_64 and aarch64 tables (Linux 7.4-rc6).
+  audit-userspace 4.2.3 was current when this was written.
+- **Linking.** A host name is tied to an address when the vulnerability scanner reported that name
+  for exactly one address, else when sshd logged the address it accepted connections on (`LogLevel
+  VERBOSE`), else by the destination of the flows its SSH logins came in on. A login, failure or
+  disconnect is matched to the flow from the same client address and source port that started up to
+  12 hours before it (5 minutes after, for clock skew). An audit log without node names takes the
+  host of the syslog files collected beside it (the same folder, or the same tree before `/var/log/`).
+- **Report.** The technical report counts the rows, lists the hosts and how each was linked, and
+  names addresses with 10 or more failed logins, first those that then logged in.
 
 ### AWS CloudTrail
 

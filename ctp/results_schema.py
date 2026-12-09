@@ -127,6 +127,15 @@ CLOUD = obj({   # AWS CloudTrail (ctp/cloudtrail.py), only when CloudTrail was r
     "instances": {"type": "object", "additionalProperties": STR}, "hosts": {"type": "object"}, "note": STR,
 })
 
+LINUX_LOGS = obj({   # Linux host logs (ctp/linuxlogs.py), only when they were read; the rows are in normalized/
+    "tables": counts(), "files": arr(STR),
+    "hosts": arr(obj({"host": STR, "host_ip": opt(STR), "linked_by": STR, "logins": INT, "failed_logins": INT,
+                      "sudo_commands": INT})),
+    "logins": INT, "failed_logins": INT, "logins_matched_to_flows": INT, "time_assumed_lines": INT,
+    "password_guessing": arr(obj({"client_ip": STR, "failures": INT, "successful_logins": INT, "hosts": STR,
+                                  "users": STR, "first": opt(STR), "last": opt(STR)})),
+})
+
 SCHEMA = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "Cyber Terrain Prioritization results.json",
@@ -157,6 +166,7 @@ SCHEMA = {
         "article_briefs": {"type": "object"},
         "cloud": CLOUD,
         "f5_admin": F5_ADMIN,
+        "linux_logs": LINUX_LOGS,
         # MITRE ATT&CK technique ID -> name, hosts and count (ctp/attack.py)
         "attack": {"type": "object", "additionalProperties": obj({"name": STR, "hosts": arr(STR), "count": INT})},
     }),

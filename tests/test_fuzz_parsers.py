@@ -45,7 +45,7 @@ except ImportError:  # pragma: no cover - the tests below skip
     st = None
 
 from ctp.errors import UserError
-from ctp.parsers import FORMATS, detect, filebeat, generic, nessus, paloalto, suricata, vpcflow, zeek
+from ctp.parsers import FORMATS, detect, filebeat, generic, linux, nessus, paloalto, suricata, vpcflow, zeek
 from ctp.schema import Finding, Flow, ParseStats, ThreatEvent, ZeekEvent
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -537,7 +537,7 @@ class GenericFlowFuzz(FuzzCase):
             path = self.write("blob.log", data)
             self.run_detected(path)
             for parse in (zeek.parse, filebeat.parse, paloalto.parse, suricata.parse, generic.parse,
-                          vpcflow.parse, nessus.parse_csv, nessus.parse_xml):
+                          vpcflow.parse, nessus.parse_csv, nessus.parse_xml, linux.parse_syslog, linux.parse_audit):
                 self.run_reader(parse, path)
 
 
@@ -561,6 +561,43 @@ class VpcFlowFuzz(FuzzCase):
             path = self.write("vpc.log", "\n".join(lines) + "\n")
             self.run_reader(vpcflow.parse, path)
             self.run_detected(path)
+
+
+class LinuxLogFuzz(FuzzCase):
+    """Hostile syslog and audit lines: headers that almost match, broken key=value text, bad hex."""
+    if st is not None:
+        syslog_line = st.builds(
+            lambda head, prog, msg: f"{head} web01 {prog}: {msg}",
+            st.sampled_from(["Dec  9 10:00:01", "Feb 30 25:61:61", "<999>Jan  1 00:00:00", "2026-12-09T10:00:01Z",
+                             "2026-13-45T99:99:99+99:99", "<13>1 2026-12-09T10:00:01.123456789Z"]),
+            st.sampled_from(["sshd-session[1]", "sudo", "su[2]", "useradd[3]", "systemd-logind[4]", "login",
+                             "sshd[x]", "kernel"]),
+            st.one_of(hostile_text, st.sampled_from([
+                "Accepted password for  from 999.1.1.1 port 99999 ssh2",
+                "Failed password for invalid user \x00 from ::ffff:10.0.0.1 port -1 ssh2",
+                "   bob : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=#777#040x",
+                "new user: name=, UID=, GID=1, home=, shell=",
+                "pam_unix(sshd:auth): authentication failure; rhost=fe80::1%eth0 user=",
+                "drop connection #1 from [10.0.0.1]:70000 on [::1]:22 penalty: x"])))
+        audit_line = st.builds(
+            lambda t, sec, body: f"type={t} msg=audit({sec}:1): {body}",
+            st.sampled_from(["SYSCALL", "EXECVE", "SOCKADDR", "PROCTITLE", "USER_LOGIN", "PATH"]),
+            st.sampled_from(["1796810520.123", "0.000", "99999999999999.999", "1.1"]),
+            st.one_of(hostile_text, st.sampled_from([
+                "argc=99999 a0=ZZ a1[0]=41 a1[x]=42", "saddr=0A00", "saddr=02", "saddr=0200FFFF0A000001",
+                "proctitle=0", "proctitle=FFFE00", "msg='op=login addr=999.1.1.1 res=success",
+                "arch=c000003e syscall=99999999999999999999 a0=41", "arch=zz syscall=x"])))
+
+        @given(st.lists(syslog_line, max_size=20), st.booleans())
+        def test_hostile_syslog(self, lines, gz):
+            path = self.write("secure", "\n".join(lines), gz=gz)
+            self.run_reader(linux.parse_syslog, path)
+            self.run_detected(path)
+
+        @given(st.lists(audit_line, max_size=20), st.booleans())
+        def test_hostile_audit(self, lines, gz):
+            path = self.write("audit.log", "\n".join(lines), gz=gz)
+            self.run_reader(linux.parse_audit, path)
 
 
 class PcapHandoffFuzz(FuzzCase):
