@@ -156,10 +156,12 @@ def _is_capture(path: str, overrides: dict[str, str]) -> bool:
 
 def _run(ds, archive_paths, outdir, cfg, article_previews, article_preview_cache, networks=(), report=None,
          tell=lambda event: None, sweep_files=(), found: bundle.Bundle | None = None):
-    if not ds.flows and not ds.threats and not ds.cloud_events and not (archive_paths and cfg.ioc_text_sweep and sweep_files):
+    from . import f5admin
+    if not ds.flows and not ds.threats and not ds.cloud_events and not f5admin.present(ds.zeek_events) \
+            and not (archive_paths and cfg.ioc_text_sweep and sweep_files):
         raise UserError("No network telemetry was provided (or none could be parsed). "
-                         "Add Zeek conn.log, Palo Alto traffic/threat logs, IDS alerts, a flow CSV "
-                         "or AWS CloudTrail logs." + (_bundle_problems(found) if found else ""))
+                         "Add Zeek conn.log, Palo Alto traffic/threat logs, IDS alerts, a flow CSV, "
+                         "AWS CloudTrail or F5 BIG-IP logs." + (_bundle_problems(found) if found else ""))
     archive, archive_stats = read_archives(archive_paths)
     ds.stats.extend(archive_stats)
     res = correlate(ds, cfg)
@@ -187,9 +189,15 @@ def _run(ds, archive_paths, outdir, cfg, article_previews, article_preview_cache
             res["ioc_archive"]["text_sweep"] = swept
     if found and found.archives:
         res["bundles"] = found.summary()
+    # BIG-IP sign-ins and changes, flagged against the alerts and IOC matches found above
+    admin = f5admin.analyze(ds.zeek_events, ds.threats, cfg.internal_nets, res.get("ioc_matches"))
+    if admin:
+        res["f5_admin"] = f5admin.public(admin)
     res["config"]["normalized_copies"] = cfg.normalized_copies
     tell({"stage": "report"})
-    return res, write_all(res, ds, outdir, copies=cfg.normalized_copies)
+    paths = write_all(res, ds, outdir, copies=cfg.normalized_copies)
+    paths.update(f5admin.write_table(admin, outdir))      # small: written even without the full copies
+    return res, paths
 
 
 def _bundle_problems(found: bundle.Bundle, most: int = 8) -> str:
