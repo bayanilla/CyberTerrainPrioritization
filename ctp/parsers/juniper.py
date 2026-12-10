@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 
 from ..schema import Flow, ParseStats
 from ._util import clean_ip, clean_port, clean_proto, count, open_text, parse_ts
-from .paloalto import log_addresses
+from .paloalto import log_addresses, nat_seen
 
 # "_LS" marks a message from a logical system; AppTrack (application tracking) sends its own session messages.
 LOG_TAG = re.compile(r"\b(?:RT_|IDP_|UI_|SSHD_|KMD_|AUTHD_)[A-Z0-9_]+")
@@ -166,6 +166,12 @@ def parse(path: str, stats: ParseStats):
     saw_close = False
     seen: set[tuple] = set()          # (src, sport, dst, dport, proto) of every RT_FLOW session
     apptrack: dict[tuple, tuple] = {}  # the same key -> (rank, flow): AppTrack's latest word on a session
+    nat: dict[int, tuple] = {}        # id(flow) -> its addresses before / after NAT, given with the flow
+
+    def out(flows):
+        for f in flows:
+            yield f
+            yield from nat_seen(f, nat.pop(id(f), ()))
     with open_text(path) as fh:
         for line in fh:
             line = unwrap(line)
@@ -194,10 +200,15 @@ def parse(path: str, stats: ParseStats):
                          ts, stats)
             if flow is None:
                 continue
+            # the public address the client used (destination NAT) and the source after source NAT
+            nat[id(flow)] = (("pre_nat_dst", rec.get("destination-address")),
+                             ("nat_src", rec.get("nat-source-address")))
             five = (flow.src_ip, flow.src_port, flow.dst_ip, flow.dst_port, flow.proto)
             if family == "APPTRACK":
                 rank = APPTRACK_RANK[kind]
                 if five not in apptrack or rank >= apptrack[five][0]:
+                    if five in apptrack:
+                        nat.pop(id(apptrack[five][1]), None)
                     if kind != "CLOSE":
                         flow.established = True     # still open when this update was sent
                     apptrack[five] = (rank, flow)
@@ -214,22 +225,22 @@ def parse(path: str, stats: ParseStats):
             if kind == "CLOSE":
                 saw_close = True
                 if key:
-                    open_sessions.pop(key, None)
+                    nat.pop(id(open_sessions.pop(key, None)), None)
                     closed.add(key)
-            yield flow
+            yield from out([flow])
     extra = [f for five, (_r, f) in apptrack.items() if five not in seen]
     if extra:
         stats.note(f"{len(extra)} session(s) known only from AppTrack messages (no RT_FLOW session log for them)")
-        yield from extra
+        yield from out(extra)
     if apptrack and len(extra) < len(apptrack):
         stats.note(f"{len(apptrack) - len(extra)} AppTrack session(s) not counted again: the RT_FLOW session log "
                    "has them")
     if open_sessions:
         stats.note(f"{len(open_sessions)} session(s) were created but not closed in this file; "
                    "kept as open sessions without byte counts")
-    yield from open_sessions.values()
+    yield from out(open_sessions.values())
     if unkeyed and not saw_close:     # only CREATEs were logged: each one is a session
-        yield from unkeyed
+        yield from out(unkeyed)
     elif unkeyed:
         stats.note(f"{len(unkeyed)} session-create message(s) without a session id were not counted: "
                    "the file has close messages, which carry the same sessions with their bytes")

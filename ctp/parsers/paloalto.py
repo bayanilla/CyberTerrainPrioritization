@@ -127,6 +127,21 @@ def alt_addresses(get, flow: Flow):
                               established=flow.established)
 
 
+def nat_seen(flow: Flow, pairs):
+    """AddressSeen for each (field, address) a reader kept beside a session: the public address a
+    client used before destination NAT (pre_nat_dst), the source after source NAT (nat_src), ...
+    Addresses that are the session's own ends, empty, 0.0.0.0 or :: are left out."""
+    seen = {flow.src_ip, flow.dst_ip}
+    for field, raw in pairs or ():
+        ip = clean_ip(str(raw).rsplit("/", 1)[0]) if raw else None
+        if ip is None or ip in seen or ip in ("0.0.0.0", "::"):
+            continue
+        seen.add(ip)
+        yield AddressSeen(ts=flow.ts, ip=ip, field=field, src_ip=flow.src_ip, dst_ip=flow.dst_ip,
+                          dst_port=flow.dst_port, proto=flow.proto, action=flow.action,
+                          established=flow.established)
+
+
 def _line_ips(text: str) -> list[str]:
     """Every IPv4 / IPv6 address written in a line, in order, once each (the IOC sweep's patterns)."""
     from ..ioc_archive import _IPV4, _IPV6, _ipv4, _ipv6

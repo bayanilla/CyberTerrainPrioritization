@@ -47,6 +47,7 @@ from datetime import datetime, timezone
 from ..errors import UserError
 from ..schema import Flow, ParseStats
 from ._util import clean_ip, clean_port, clean_proto, count, open_text, to_int
+from .paloalto import nat_seen
 
 DEFAULT_FIELDS = ["version", "account-id", "interface-id", "srcaddr", "dstaddr", "srcport", "dstport",
                   "protocol", "packets", "bytes", "start", "end", "action", "log-status"]
@@ -258,12 +259,13 @@ class _Dir:
 
 class _Session:
     """One session being joined: its two directions (index 0 = from key[0] to key[1])."""
-    __slots__ = ("dirs", "last", "proto")
+    __slots__ = ("dirs", "last", "proto", "nat")
 
     def __init__(self, proto):
         self.dirs: list = [None, None]
         self.last = None
         self.proto = proto
+        self.nat: dict = {}           # (field, interface-side address) the pkt-* fields replaced
 
 
 class _Joiner:
@@ -280,7 +282,7 @@ class _Joiner:
         self.replies = 0
         self.capped = False
 
-    def add(self, src, sport, dst, dport, proto, nbytes, packets, start, end, action, flags, eni):
+    def add(self, src, sport, dst, dport, proto, nbytes, packets, start, end, action, flags, eni, nat=()):
         a = (src, -1 if sport is None else sport)        # -1: no port (keeps the key sortable)
         b = (dst, -1 if dport is None else dport)
         # The key is the same for a record and its reply (endpoints in sorted order); d says which
@@ -291,7 +293,7 @@ class _Joiner:
         stamp = end if end is not None else start
         # The same endpoints and ports after a long silence are a new session (e.g. a reused port).
         if sess is not None and stamp is not None and sess.last is not None and stamp - sess.last > IDLE_SECONDS:
-            yield self._flow(key, self.open.pop(key))
+            yield from self._emit(key, self.open.pop(key))
             sess = None
         if sess is None:
             sess = self.open[key] = _Session(proto)
@@ -300,6 +302,8 @@ class _Joiner:
             side = sess.dirs[d] = _Dir(self.seen)
             if sess.dirs[1 - d] is not None:
                 self.replies += 1
+        for pair in nat:
+            sess.nat[pair] = None
         tally = side.eni.setdefault(eni, [0, 0])
         tally[0] += nbytes
         tally[1] += packets
@@ -323,18 +327,25 @@ class _Joiner:
             cutoff = self.newest - IDLE_SECONDS
             done = [k for k, s in self.open.items() if s.last is not None and s.last < cutoff]
             for k in done:
-                yield self._flow(k, self.open.pop(k))
+                yield from self._emit(k, self.open.pop(k))
         if len(self.open) > MAX_OPEN:
             if not self.capped:
                 self.capped = True
                 self.stats.note("too many sessions open at once (busy or out-of-order file): some "
                                 "request/reply records could not be joined and count as separate sessions")
             for k in list(self.open)[: len(self.open) - MAX_OPEN // 2]:
-                yield self._flow(k, self.open.pop(k))
+                yield from self._emit(k, self.open.pop(k))
+
+    def _emit(self, key, sess):
+        """The session's Flow, then the interface-side addresses its records named (a NAT
+        gateway's or EKS node's own address), which stay searchable in the address index."""
+        flow = self._flow(key, sess)
+        yield flow
+        yield from nat_seen(flow, sess.nat)
 
     def finish(self):
         for k in list(self.open):
-            yield self._flow(k, self.open.pop(k))
+            yield from self._emit(k, self.open.pop(k))
         if self.replies:
             self.stats.note(f"{self.replies} session(s) had request and reply logged separately; "
                             "each was joined into one session")
@@ -442,9 +453,11 @@ def parse(path: str, stats: ParseStats):
         start, end = _epoch(rec.get("start")), _epoch(rec.get("end"))
         untimed = untimed or start is None
         action = str(rec.get("action") or "").upper()
+        nat = (("nat_src", rec.get("srcaddr")),) if s_pkt else ()
+        nat += (("nat_dst", rec.get("dstaddr")),) if d_pkt else ()
         yield from join.add(src, clean_port(rec.get("srcport")), dst, clean_port(rec.get("dstport")), proto,
                             count(rec.get("bytes")), count(rec.get("packets")), start, end, action,
-                            to_int(rec.get("tcp-flags"), 0) or 0, str(rec.get("interface-id") or ""))
+                            to_int(rec.get("tcp-flags"), 0) or 0, str(rec.get("interface-id") or ""), nat)
     yield from join.finish()
     if untimed:
         stats.note("some records had no start time (kept, untimed)")

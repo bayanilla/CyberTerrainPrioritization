@@ -62,6 +62,7 @@ from . import f5_admin
 from ._util import clean_ip, clean_port, clean_proto, count, open_text
 from .juniper import syslog_time, unwrap
 from .layout import stamp
+from .paloalto import nat_seen
 
 DEFAULT_ORDER = ["management_ip_address", "bigip_hostname", "context_type", "context_name", "src_ip", "dest_ip",
                  "src_port", "dest_port", "vlan", "protocol", "route_domain", "acl_rule_name", "action",
@@ -242,13 +243,18 @@ def _structured(rec: dict, line: str, kind: str, stats: ParseStats):
     proto = clean_proto(_first(rec, ("ip_protocol", "protocol")))
     if kind in ("ASM", "LTM", "APM", "BOT") and proto not in ("tcp", "udp"):
         proto = "tcp"                   # web and access events ride on TCP
-    yield Flow(ts=ts, src_ip=src, dst_ip=dst, src_port=sport, dst_port=dport, proto=proto,
-               action="deny" if deny else "allow", established=not deny,
-               bytes_out=count(_first(rec, ("bytes_in", "Bytes_In"))),       # F5 "in" = from the client
-               bytes_in=count(_first(rec, ("bytes_out", "Bytes_Out"))),
-               app=_first(rec, ("context_name", "virtual_name", "virtual_server", "virtual_server_name",
-                                "policy_name", "Access_Profile")),
-               src_zone=_first(rec, ("vlan",)).lower())
+    flow = Flow(ts=ts, src_ip=src, dst_ip=dst, src_port=sport, dst_port=dport, proto=proto,
+                action="deny" if deny else "allow", established=not deny,
+                bytes_out=count(_first(rec, ("bytes_in", "Bytes_In"))),       # F5 "in" = from the client
+                bytes_in=count(_first(rec, ("bytes_out", "Bytes_Out"))),
+                app=_first(rec, ("context_name", "virtual_name", "virtual_server", "virtual_server_name",
+                                  "policy_name", "Access_Profile")),
+                src_zone=_first(rec, ("vlan",)).lower())
+    yield flow
+    # the address the client used when the session went to a translated or pool address (AFM NAT,
+    # virtual server), and the source after source NAT, stay searchable
+    yield from nat_seen(flow, [("pre_nat_dst", rec.get(k)) for k in DST[1:]]
+                        + [("nat_src", rec.get("translated_src_ip"))])
     marks = _marks(rec)
     if marks:
         yield ZeekEvent(ts=ts, stream="mapped", uid="", src_ip=src, dst_ip=dst, fields=marks)
