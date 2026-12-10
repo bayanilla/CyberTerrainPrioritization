@@ -29,9 +29,9 @@ import shutil
 import duckdb
 
 from ..schema import ParseStats, ThreatEvent
-from ..store import utc
+from ..store import SIGHTINGS_DIR, sighting_row, utc, write_sightings
 from ._util import clean_ip, norm_header, open_gzip_binary
-from .paloalto import DENY_ACTIONS, HEADER_ALIASES
+from .paloalto import ALT_FIELDS, DENY_ACTIONS, GP_HEADERS, HEADER_ALIASES, log_addresses
 from .zeek import ESTABLISHED_STATES, REJECTED_STATES
 
 # Plain dotted-quad IPv4 with no leading zeros: its canonical form is itself. Every other
@@ -381,6 +381,7 @@ def _paloalto(path, name, fid, base, workdir, con, stats, header):
     def c(key):
         return f"c{idx[key]}" if key in idx else "CAST(NULL AS VARCHAR)"
 
+
     ts_text = "coalesce(" + ", ".join([f"nullif(trim(c{i}), '')" for i in ts_cols] + ["NULL"]) + ")"
     kind = f"upper(trim(coalesce(nullif({c('type')}, ''), 'TRAFFIC')))"
     nums = [c(k) for k in ("src_port", "dst_port", "bytes_sent", "bytes_received")]
@@ -404,9 +405,11 @@ def _paloalto(path, name, fid, base, workdir, con, stats, header):
     b_in = f"coalesce(CAST(nullif(trim({c('bytes_received')}), '') AS BIGINT), 0)"
     port = lambda k: (f"CASE WHEN CAST(nullif(trim({c(k)}), '') AS BIGINT) <= 65535 "
                       f"THEN CAST(nullif(trim({c(k)}), '') AS INTEGER) END")
-    select = f"""
+    alt = [k for k in ALT_FIELDS if k in idx]
+    alt_cols = "".join(f", {c(k)} AS alt_{k}" for k in alt)
+    r_cte = f"""
         WITH r AS (
-            SELECT pr.ln, {_ip('src', 'ms')} AS src_ip, {_ip('dst', 'md')} AS dst_ip, {ts_us} AS ts_us,
+            SELECT pr.ln{alt_cols}, {_ip('src', 'ms')} AS src_ip, {_ip('dst', 'md')} AS dst_ip, {ts_us} AS ts_us,
                    {port('src_port')} AS src_port, {port('dst_port')} AS dst_port,
                    CASE {proto} WHEN '6' THEN 'tcp' WHEN '17' THEN 'udp' WHEN '1' THEN 'icmp' WHEN '58' THEN 'icmp'
                         WHEN '' THEN 'other'
@@ -416,7 +419,8 @@ def _paloalto(path, name, fid, base, workdir, con, stats, header):
                    trim(coalesce({c('app')}, '')) AS app, lower(trim(coalesce({c('src_zone')}, ''))) AS src_zone,
                    lower(trim(coalesce({c('dst_zone')}, ''))) AS dst_zone
             FROM pr LEFT JOIN ipmap ms ON ms.raw = pr.src LEFT JOIN ipmap md ON md.raw = pr.dst
-            WHERE {kind} = 'TRAFFIC')
+            WHERE {kind} = 'TRAFFIC')"""
+    select = r_cte + f"""
         SELECT {base} + row_number() OVER (ORDER BY ln) - 1 AS ord, ts_us, src_ip, dst_ip, src_port, dst_port, proto,
                CASE WHEN denied THEN 'deny' ELSE 'allow' END AS action,
                (NOT denied AND (bytes_in > 0 OR no_in)) AS established, bytes_out, bytes_in, app, src_zone,
@@ -442,12 +446,63 @@ def _paloalto(path, name, fid, base, workdir, con, stats, header):
     stats.read += con.execute("SELECT count(*) FROM pr").fetchone()[0]
     _drops(con, stats, f"""
         SELECT reason, count(*) FROM (
-            SELECT pr.ln, CASE WHEN {kind} NOT IN ('TRAFFIC', 'THREAT') THEN {kind} || ' log type not used'
+            SELECT pr.ln, CASE WHEN {kind} NOT IN ('TRAFFIC', 'THREAT') THEN {kind} || ' log: addresses indexed, not read as traffic'
                                ELSE 'missing or invalid IP' END AS reason
             FROM pr LEFT JOIN ipmap ms ON ms.raw = pr.src LEFT JOIN ipmap md ON md.raw = pr.dst
             WHERE {kind} NOT IN ('TRAFFIC', 'THREAT') OR {_ip('src', 'ms')} IS NULL OR {_ip('dst', 'md')} IS NULL)
         GROUP BY reason ORDER BY min(ln)""")
     if untimed:
         stats.note(UNTIMED_NOTE)
+    if alt:
+        _pa_sightings(con, r_cte, alt, name, fid, workdir)
+    _pa_other_types(con, kind, header, name, fid, workdir)
     return int(kept), threats
+
+
+def _pa_other_types(con, kind: str, header: list[str], name: str, fid: int, workdir: str) -> None:
+    """The addresses in rows of other log types (few in a traffic export), through the Python
+    parser's own log_addresses, so both readers index the same."""
+    rows = con.execute(f"SELECT {kind}, {', '.join(f'c{i}' for i in range(len(header)))} FROM pr "
+                       f"WHERE {kind} NOT IN ('TRAFFIC', 'THREAT') ORDER BY ln").fetchall()
+    if not rows:
+        return
+    gp_idx = {k: next((header.index(a) for a in al if a in header), None) for k, al in GP_HEADERS.items()}
+    out = []
+    for kd, *cells in rows:
+        cells = [x if x is not None else "" for x in cells]
+        gp = (lambda k, cells=cells: cells[gp_idx[k]] if gp_idx[k] is not None else None) \
+            if kd == "GLOBALPROTECT" else None
+        for a in log_addresses(kd, ",".join(cells).rstrip(","), gp):
+            a.source = name
+            out.append(sighting_row(a))
+    if out:
+        write_sightings(con, workdir, out, f"f{fid}_native_logs")
+
+
+def _pa_sightings(con, r_cte: str, alt: list[str], name: str, fid: int, workdir: str) -> None:
+    """The NAT / X-Forwarded-For addresses of the TRAFFIC rows kept, as paloalto.alt_addresses
+    gives them: each comma-separated part an address, none equal to the session's own source or
+    destination or to 0.0.0.0 / ::, each address once per row (first column wins)."""
+    parts = " UNION ALL ".join(
+        f"SELECT ln, {i} AS col, '{k}' AS field, trim(unnest(string_split(alt_{k}, ','))) AS raw, "
+        f"generate_subscripts(string_split(alt_{k}, ','), 1) AS part FROM r "
+        f"WHERE src_ip IS NOT NULL AND dst_ip IS NOT NULL AND trim(coalesce(alt_{k}, '')) <> ''"
+        for i, k in enumerate(alt))
+    con.execute(f"CREATE OR REPLACE TEMP TABLE pa_alt AS {r_cte} {parts}")
+    _ip_map(con, "pa_alt", ["raw"])
+    out = os.path.join(workdir, SIGHTINGS_DIR)
+    os.makedirs(out, exist_ok=True)
+    target = os.path.join(out, f"f{fid}_native.parquet")
+    con.execute(f"""
+        COPY ({r_cte}, a AS (
+            SELECT a.ln, a.field, {_ip('a.raw', 'm')} AS ip, a.col, a.part
+            FROM pa_alt a LEFT JOIN ipmap m ON m.raw = a.raw)
+        SELECT r.ts_us, a.ip, a.field, r.src_ip, r.dst_ip, r.dst_port, r.proto,
+               CASE WHEN r.denied THEN 'deny' ELSE 'allow' END AS action,
+               (NOT r.denied AND (r.bytes_in > 0 OR r.no_in)) AS established, '{_q(name)}' AS source, '' AS log_type, '' AS line
+        FROM a JOIN r ON r.ln = a.ln
+        WHERE a.ip IS NOT NULL AND a.ip NOT IN ('0.0.0.0', '::') AND a.ip <> r.src_ip AND a.ip <> r.dst_ip
+        QUALIFY row_number() OVER (PARTITION BY a.ln, a.ip ORDER BY a.col, a.part) = 1
+        ORDER BY a.ln, a.col, a.part) TO '{_q(target)}' (FORMAT parquet)""")
+    con.execute("DROP TABLE IF EXISTS pa_alt")
 

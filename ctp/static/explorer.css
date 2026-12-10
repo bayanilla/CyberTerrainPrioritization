@@ -320,3 +320,10 @@ body:not(.gl3d) #viewctl,body.focused #viewctl{display:none}
 [data-theme="light"] .cloud-badge,[data-theme="light"] .cloud-tag{border-color:#b8670a;color:#b8670a}
 [data-theme="light"] .cloud-badge.flagged,[data-theme="light"] .cloud-pill.high,[data-theme="light"] .cloud-warn{color:#da3737;border-color:#da3737}
 [data-theme="light"] .cloud-pill.medium{color:#c98a00}
+
+/* every address seen: search results below the host list, and the address card */
+.addr-head{margin:12px 8px 4px;padding-top:8px;border-top:1px solid var(--line);color:var(--muted);font-size:11px;letter-spacing:.06em;text-transform:uppercase}
+.hrow.arow .nm{white-space:normal}
+.ocs{display:inline-flex;flex-wrap:wrap;gap:4px;margin:2px 0}
+.oc{font-family:var(--mono);font-size:10.5px;padding:1px 6px;border-radius:9px;border:1px solid currentColor;white-space:nowrap}
+.oc.ans{color:#3ddc97}.oc.ref{color:#f5b942}.oc.den{color:#ff6b6b}.oc.nor{color:#9aa4b2}.oc.alr{color:#ff9f43}.oc.evt{color:#8ab4ff}

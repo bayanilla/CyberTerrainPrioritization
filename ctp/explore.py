@@ -179,10 +179,12 @@ def _cut(rows: list, cap: int | None, keep=lambda r: False) -> list:
 
 
 def build(res: dict, ds, cfg: Config | None = None, cap: int | None | str = "setting",
-          contacts_path: str | None = None) -> dict:
+          contacts_path: str | None = None, addresses_path: str | None = None) -> dict:
     """The Explorer data for a run. ``cap``: rows kept in each host's lists (None keeps every row; left
     out, CTP_EXPLORER_LIST_CAP or 2,000). ``contacts_path``: also write every host's full lists
-    there (Parquet), for the upload server."""
+    there (Parquet), for the upload server. ``addresses_path``: the run's address index
+    (Store.write_address_index); a small one is carried in the page, so a saved page can search
+    every address too."""
     if cap == "setting":
         cap = list_cap()
     cfg = cfg or Config(internal_nets=res["config"]["internal_nets"])
@@ -553,6 +555,9 @@ def build(res: dict, ds, cfg: Config | None = None, cap: int | None | str = "set
         "start": (keep[0] if telemetry_only and keep else res["hosts"][0]["host"] if res["hosts"] else None),
         "timeline": timeline,
     }
+    addr = address_data(addresses_path)
+    if addr is not None:
+        data["addresses"] = addr
     if res.get("cloud"):
         from .cloudtrail import explorer as cloud_explorer
         cloud_explorer(data, res["cloud"])          # the AWS account node, host cards, CloudTrail-only view
@@ -852,6 +857,43 @@ def _read(name: str) -> str:
 
 
 CONTACTS_FILE = os.path.join("normalized", "explorer_contacts.parquet")
+ADDRESSES_FILE = os.path.join("normalized", "addresses.parquet")
+# The address index goes into the page itself when it has at most this many rows
+# (CTP_EXPLORER_ADDRESS_ROWS); a larger one is searched through the upload server.
+ADDRESS_ROWS_IN_PAGE = 25_000
+ADDRESS_COLS = ["ip", "role", "peer", "sessions", "answered", "refused", "denied", "no_reply", "alerts",
+                "events", "ports", "first", "last", "example"]
+
+
+def address_rows_in_page() -> int:
+    raw = os.environ.get("CTP_EXPLORER_ADDRESS_ROWS", "").strip()
+    try:
+        return max(0, int(raw)) if raw else ADDRESS_ROWS_IN_PAGE
+    except ValueError:
+        return ADDRESS_ROWS_IN_PAGE
+
+
+def address_data(path: str | None) -> dict | None:
+    """The page's ``addresses`` block: how many addresses and rows the run's index has, and the
+    rows themselves when there are few enough (else the page asks the upload server)."""
+    if not path or not os.path.exists(path):
+        return None
+    from . import db
+    con = db.connect()
+    try:
+        n_rows, n_ips = con.execute("SELECT count(*), count(DISTINCT ip) FROM read_parquet(?)", [path]).fetchone()
+        out = {"cols": ADDRESS_COLS, "addresses": int(n_ips), "rows_total": int(n_rows), "rows": None}
+        if n_rows <= address_rows_in_page():
+            out["rows"] = [[*r[:10], list(r[10] or []), _iso_or_none(r[11]), _iso_or_none(r[12]), r[13]] for r in con.execute(
+                f"SELECT {', '.join(ADDRESS_COLS)} FROM read_parquet(?) ORDER BY ip, role, sessions DESC, events DESC, peer",
+                [path]).fetchall()]
+    finally:
+        con.close()
+    return out
+
+
+def _iso_or_none(ts):
+    return ts.isoformat(timespec="seconds") + "Z" if ts is not None else None
 
 
 def full_lists(path: str, host: str) -> dict:

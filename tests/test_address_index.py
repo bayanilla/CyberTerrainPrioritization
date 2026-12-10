@@ -1,0 +1,143 @@
+"""Every address a Palo Alto log names is searchable, with how its sessions ended (address index)."""
+import csv
+import os
+import shutil
+import tempfile
+import unittest
+
+import duckdb
+
+from ctp import explore
+from ctp.pipeline import run
+from ctp.store import address_rows, address_search
+
+HEADER = ["Receive Time", "Serial #", "Type", "Threat/Content Type", "Source address", "Destination address",
+          "NAT Source IP", "NAT Destination IP", "Rule", "Application", "Source Zone", "Destination Zone",
+          "Source Port", "Destination Port", "IP Protocol", "Action", "Bytes", "Bytes Sent", "Bytes Received",
+          "Start Time", "X-Forwarded-For IP", "Threat/Content Name", "Severity"]
+
+
+def row(kind, sub, src, dst, nsrc, ndst, zs, zd, port, action, sent, recv, xff="", threat="", sev=""):
+    return ["2026/12/09 10:00:00", "0164", kind, sub, src, dst, nsrc, ndst, "r", "ssl", zs, zd, "50000", port,
+            "tcp", action, str(sent + recv), str(sent), str(recv), "2026/12/09 09:59:58", xff, threat, sev]
+
+
+ROWS = [
+    row("TRAFFIC", "end", "10.1.1.10", "203.0.113.1", "198.51.100.10", "0.0.0.0", "trust", "untrust", "443", "allow", 900, 5000),
+    # outside to the firewall's own public address, denied: neither end is a host
+    row("TRAFFIC", "drop", "203.0.113.2", "198.51.100.10", "", "", "untrust", "untrust", "22", "deny", 60, 0),
+    # inbound to a published server: logged before NAT, so both ends are outside
+    row("TRAFFIC", "end", "203.0.113.3", "198.51.100.11", "", "10.0.5.5", "untrust", "dmz", "443", "allow", 800, 4000),
+    row("THREAT", "url", "10.1.1.11", "203.0.113.4", "", "", "trust", "untrust", "80", "alert", 0, 0, threat="x", sev="low"),
+    # behind a proxy: only the X-Forwarded-For column names the client
+    row("TRAFFIC", "end", "198.51.100.20", "10.0.5.6", "", "", "untrust", "dmz", "443", "allow", 500, 900,
+        xff="203.0.113.6, 203.0.113.16"),
+    # allowed, nothing came back
+    row("TRAFFIC", "end", "10.1.1.12", "203.0.113.7", "", "", "trust", "untrust", "4444", "allow", 70, 0),
+    # probe at an internal address that never answered
+    row("TRAFFIC", "drop", "203.0.113.8", "10.0.5.9", "", "", "untrust", "dmz", "3389", "deny", 60, 0),
+]
+SYSLOG = ("<14>Dec  9 10:00:00 fw01 1,2026/12/09 10:00:00,0164,TRAFFIC,end,2561,2026/12/09 10:00:00,10.1.1.20,"
+          "198.51.100.30,198.51.100.10,10.0.7.7,rule1,,,ssl,vsys1,trust,untrust,e1/2,e1/1,fwd,"
+          "2026/12/09 10:00:00,1234,1,50001,443,40001,443,0x400000,tcp,allow,6000,1000,5000,12,"
+          "2026/12/09 09:59:58,2,any,,1,0x0,US,US,,6,6,tcp-fin\n"
+          # GlobalProtect: public address, then the tunnel address it was given (PAN-OS field layout)
+          "<14>Dec  9 10:00:01 fw01 1,2026/12/09 10:00:01,0164,GLOBALPROTECT,0,2561,2026/12/09 10:00:01,vsys1,"
+          "gateway-auth,login,LDAP,,bob,US,laptop,203.0.113.5,,10.9.0.5,,abc,,6.2,windows,10,1,,,,success,,0\n"
+          # a System line: its address is only in free text
+          "<14>Dec  9 10:00:02 fw01 1,2026/12/09 10:00:02,0164,SYSTEM,auth,2561,2026/12/09 10:00:02,,auth-fail,admin,"
+          "0,0,general,medium,\"failed authentication for user 'admin'. From: 203.0.113.21.\",1234,0x0\n")
+# a GlobalProtect export from the web UI, and a System log file on its own (detected as Palo Alto)
+GP_CSV = ("Receive Time,Serial #,Type,Threat/Content Type,Generate Time,Virtual System,Event ID,Stage,"
+          "Source User,Public IP,Public IPv6,Private IP,Private IPv6,Status\n"
+          "2026/12/09 10:06:00,0164,GLOBALPROTECT,0,2026/12/09 10:06:00,vsys1,portal-auth,login,mallory,"
+          "203.0.113.23,,0.0.0.0,,failure\n")
+SYSTEM_ONLY = ("<14>Dec  9 11:00:00 fw01 1,2026/12/09 11:00:00,0164,SYSTEM,general,2561,2026/12/09 11:00:00,,"
+               "general,,0,0,general,informational,\"User admin logged in via Web from 198.51.100.77\",1,0x0\n")
+# a traffic export with a User-ID row among its TRAFFIC rows (read by the native reader)
+
+
+
+
+class AddressIndexTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        src = os.path.join(cls.tmp, "in")
+        os.makedirs(src)
+        with open(os.path.join(src, "pa_export.csv"), "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(HEADER)
+            w.writerows(ROWS)
+        with open(os.path.join(src, "pa_syslog.log"), "w") as fh:
+            fh.write(SYSLOG)
+        with open(os.path.join(src, "gp_export.csv"), "w") as fh:
+            fh.write(GP_CSV)
+        with open(os.path.join(src, "system.log"), "w") as fh:
+            fh.write(SYSTEM_ONLY)
+        with open(os.path.join(src, "pa_export.csv"), "a", newline="") as fh:
+            csv.writer(fh).writerow(["2026/12/09 10:07:00", "0164", "USERID", "login", "", "", "", "", "",
+                                     "ip-user-mapping 203.0.113.31 to user dave"])
+        cls.outs = {}
+        for native in ("1", "0"):
+            os.environ["CTP_NATIVE_READERS"] = native
+            out = os.path.join(cls.tmp, "out" + native)
+            run([os.path.join(src, n) for n in sorted(os.listdir(src))], out)
+            cls.outs[native] = os.path.join(out, explore.ADDRESSES_FILE)
+        os.environ.pop("CTP_NATIVE_READERS", None)
+        cls.path = cls.outs["1"]
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def found(self, ip):
+        hits, _ = address_search(self.path, ip)
+        self.assertEqual([h["ip"] for h in hits], [ip], ip)
+        return hits[0]
+
+    def test_addresses_no_host_saw_are_found(self):
+        self.assertEqual(self.found("203.0.113.2")["denied"], 1)
+        self.assertEqual(self.found("203.0.113.3")["answered"], 1)
+        self.assertEqual(self.found("203.0.113.8")["denied"], 1)
+        self.assertEqual(self.found("203.0.113.4")["alerts"], 1)
+        nr = self.found("203.0.113.7")
+        self.assertEqual((nr["no_reply"], nr["answered"]), (1, 0))
+
+    def test_nat_and_xff_columns_are_read(self):
+        for ip, role, peer in (("10.0.5.5", "nat_dst", "203.0.113.3"), ("203.0.113.6", "xff", "10.0.5.6"),
+                               ("203.0.113.16", "xff", "10.0.5.6"), ("10.0.7.7", "nat_dst", "10.1.1.20"),
+                               ("198.51.100.10", "nat_src", "203.0.113.1")):
+            rows, _ = address_rows(self.path, ip)
+            self.assertIn((role, peer), {(r["role"], r["peer"]) for r in rows}, ip)
+        self.assertEqual(address_search(self.path, "0.0.0.0")[0], [])        # "no NAT" is not an address
+
+    def test_other_log_types_are_indexed(self):
+        roles = lambda ip: {(r["role"], r["peer"]) for r in address_rows(self.path, ip)[0]}
+        self.assertIn(("gp_public", "10.9.0.5"), roles("203.0.113.5"))
+        self.assertIn(("gp_private", "203.0.113.5"), roles("10.9.0.5"))
+        self.assertIn(("gp_public", "GLOBALPROTECT"), roles("203.0.113.23"))    # no tunnel address given
+        rows, _ = address_rows(self.path, "203.0.113.23")
+        self.assertIn("portal-auth login failure, user mallory", rows[0]["example"])
+        self.assertIn(("log", "SYSTEM"), roles("203.0.113.21"))
+        self.assertIn(("log", "SYSTEM"), roles("198.51.100.77"))
+        self.assertIn(("log", "USERID"), roles("203.0.113.31"))
+        self.assertEqual(self.found("203.0.113.21")["events"], 1)
+
+    def test_ranges_and_prefixes(self):
+        ips = {h["ip"] for h in address_search(self.path, "203.0.113.0/24")[0]}
+        self.assertTrue({"203.0.113.2", "203.0.113.3", "203.0.113.6", "203.0.113.8"} <= ips)
+        self.assertIn("203.0.113.16", {h["ip"] for h in address_search(self.path, "203.0.113.")[0]})
+
+    def test_native_reader_matches_python_parser(self):
+        q = "SELECT * FROM read_parquet(?) ORDER BY ALL"
+        self.assertEqual(duckdb.execute(q, [self.outs["1"]]).fetchall(), duckdb.execute(q, [self.outs["0"]]).fetchall())
+
+    def test_small_index_is_carried_in_the_page(self):
+        data = explore.read_data(open(os.path.join(os.path.dirname(os.path.dirname(self.path)), "explorer.html")).read())
+        ips = {r[0] for r in data["addresses"]["rows"]}
+        self.assertTrue({"203.0.113.2", "203.0.113.3", "203.0.113.6", "203.0.113.8"} <= ips)
+
+
+if __name__ == "__main__":
+    unittest.main()

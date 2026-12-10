@@ -187,7 +187,7 @@ class PaloAlto(Same):
     def test_awkward_but_ordinary_rows(self):
         got = self.same(self.write(PA_HEAD + "\n".join(PA_ROWS) + "\n", name="pa.csv"), fmt="paloalto", native=True)
         self.assertEqual(len(got["alerts"]), 2)
-        self.assertEqual(dict(got["dropped"]), {"SYSTEM log type not used": 1, "missing or invalid IP": 1})
+        self.assertEqual(dict(got["dropped"]), {"SYSTEM log: addresses indexed, not read as traffic": 1, "missing or invalid IP": 1})
         self.assertEqual(got["read"], len(PA_ROWS) - 1)            # the blank row is not counted
 
     def test_gzip_and_crlf(self):

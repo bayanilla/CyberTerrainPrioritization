@@ -839,7 +839,12 @@ def write_all(res: dict, ds, outdir: str, copies: bool = True) -> dict[str, str]
     # with the flow copies go every host's full Explorer lists, which the page loads one host at a
     # time when the report is opened through the upload server
     contacts = os.path.join(outdir, explore.CONTACTS_FILE) if copies else None
-    data = explore.build(res, ds, contacts_path=contacts)
+    # every address in any column a reader keeps, answered or not, inside or outside: what the
+    # Explorer's search finds when no host on the map has the address in its lists
+    addresses = os.path.join(outdir, explore.ADDRESSES_FILE)
+    ds.flow_store().write_address_index(addresses, ds.threats)
+    paths["normalized/addresses.parquet"] = addresses
+    data = explore.build(res, ds, contacts_path=contacts, addresses_path=addresses)
     with open(p, "w", encoding="utf-8") as fh:
         explore.write_html(fh, data)
     del data

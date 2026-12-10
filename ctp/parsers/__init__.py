@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gzip
 import os
+import re
 
 from . import cisco, cloudtrail, f5, filebeat, generic, juniper, linux, mde, nessus, paloalto, suricata, vpcflow, zeek
 
@@ -23,6 +24,10 @@ FORMATS = {
     "nessus": ("findings", nessus.parse_xml),
     "nessus_csv": ("findings", nessus.parse_csv),
 }
+
+
+# a PAN-OS syslog line: ...,<receive time>,<serial>,<TYPE>,  e.g. 1,2026/12/09 10:00:01,0164,GLOBALPROTECT,
+_PAN_LINE = re.compile(r",\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2},[^,]*,(?:%s)," % "|".join(paloalto.LOG_TYPES))
 
 
 def detect(path: str) -> str:
@@ -76,6 +81,9 @@ def detect(path: str) -> str:
         return "f5"
     if ",TRAFFIC," in head or ",THREAT," in head or ("source address" in low and "destination address" in low):
         return "paloalto"
+    if _PAN_LINE.search(head) or (paloalto.is_header(low) and any(
+            f",{t.lower()}," in head.lower() for t in paloalto.LOG_TYPES)):
+        return "paloalto"             # a PAN-OS log of another type (GlobalProtect, System, ...)
     if linux.looks_like_syslog(path, head):
         return "linux_syslog"
     return "generic"
