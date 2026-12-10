@@ -52,7 +52,7 @@ import re
 from ..schema import Flow, ParseStats, ThreatEvent, ZeekEvent
 from ._util import clean_ip, clean_port, clean_proto, count, open_text, parse_ts
 from .juniper import syslog_time, unwrap
-from .paloalto import log_addresses
+from .paloalto import log_addresses, nat_seen
 
 # "%ASA-6-302013:", "%ASA-session-5-106100:" (logging class tag), "%ASA-3-430005 " (no colon seen in the wild)
 MSG = re.compile(r"%(?:ASA|FTD|FWSM|PIX|NGIPS)-(?:[a-z]+-)?\d-(\d{6}):?\s*(.*)")
@@ -64,8 +64,10 @@ IFACE = r"([\w\-.:]+?(?: [\w\-.]+)*?)"
 ADDR = IFACE + ":" + IP + r"/(\d+)"
 ADDR_OPT = IFACE + ":" + IP + r"(?:/(\d+))?"
 MAPPED = r"(?: \([^)]*\))?(?:\([^)]*\))?"
+# Built messages also give each side's mapped (translated) address: "(203.0.113.10/443)"
+MAPPED_KEPT = r"(?: \(([^)]*)\))?(?:\([^)]*\))?"
 BUILT = re.compile(r"Built (inbound|outbound) (?:Probe )?(TCP|UDP|SCTP)\S* connection (\d+) for " + ADDR
-                   + MAPPED + " to " + ADDR)
+                   + MAPPED_KEPT + " to " + ADDR + MAPPED_KEPT)
 TEARDOWN = re.compile(r"Teardown (?:Probe )?(TCP|UDP|SCTP)\S* connection (\d+) for " + ADDR + r".*? to " + ADDR
                       + r".*?duration\s+(\d+):(\d+):(\d+) bytes (\d+)\s*(.*)")
 BYPASS = re.compile(r"Built (TCP|UDP) state-bypass connection (\d+) from " + ADDR + MAPPED + " to " + ADDR)
@@ -148,13 +150,17 @@ def _connection(msg_id, text, ts, built, state):
     if msg_id in ("302013", "302015"):
         b = BUILT.search(text)
         if b:
-            way, proto, cid, f_if, f_ip, f_port, t_if, t_ip, t_port = b.groups()
+            way, proto, cid, f_if, f_ip, f_port, f_map, t_if, t_ip, t_port, t_map = b.groups()
             if cid in built:               # id reused before its teardown: keep the earlier one as open
                 state["reopened"].append(built.pop(cid))
+            # the source's mapped address is its address after source NAT; the destination's is the
+            # public address the client used (destination NAT / static NAT)
             if way == "inbound":
-                built[cid] = (ts, f_ip, f_port, t_ip, t_port, proto, f_if, t_if)
+                built[cid] = (ts, f_ip, f_port, t_ip, t_port, proto, f_if, t_if,
+                              (("nat_src", f_map), ("pre_nat_dst", t_map)))
             else:
-                built[cid] = (ts, t_ip, t_port, f_ip, f_port, proto, t_if, f_if)
+                built[cid] = (ts, t_ip, t_port, f_ip, f_port, proto, t_if, f_if,
+                              (("nat_src", t_map), ("pre_nat_dst", f_map)))
             return "held"
         return None
     if msg_id in ("302014", "302016"):
@@ -169,7 +175,8 @@ def _connection(msg_id, text, ts, built, state):
                 start = (ts, t_ip, t_port, f_ip, f_port, proto, t_if, f_if)
             else:
                 start = (ts, f_ip, f_port, t_ip, t_port, proto, f_if, t_if)
-        b_ts, src, sport, dst, dport, proto, s_if, d_if = start
+        b_ts, src, sport, dst, dport, proto, s_if, d_if = start[:8]
+        state["nat"] = start[8] if len(start) > 8 else ()
         total = count(nbytes)
         est = total > 0 and not any(w in reason.lower() for w in NOT_ESTABLISHED)
         return _flow(b_ts or ts, src, sport, dst, dport, proto, "allow", est, total, 0, src_zone=s_if, dst_zone=d_if)
@@ -294,8 +301,10 @@ def parse(path: str, stats: ParseStats):
                 text = r.group(1)
             ts = syslog_time(line)
             out: list = []
+            nat: tuple = ()
             if msg_id in ("302013", "302014", "302015", "302016", "302018", "302020", "302021", "302303", "302304"):
                 flow = _connection(msg_id, text, ts, built, state)
+                nat = state.pop("nat", ())
                 if flow == "held":
                     continue
             elif msg_id.startswith("338"):
@@ -410,11 +419,13 @@ def parse(path: str, stats: ParseStats):
             if ts is None and flow.ts is None:
                 stats.note("some messages had no syslog time (kept, untimed)")
             yield flow
+            yield from nat_seen(flow, nat)
             yield from out
-    for b_ts, src, sport, dst, dport, proto, s_if, d_if in [*state["reopened"], *built.values()]:
+    for b_ts, src, sport, dst, dport, proto, s_if, d_if, *mapped in [*state["reopened"], *built.values()]:
         flow = _flow(b_ts, src, sport, dst, dport, proto, src_zone=s_if, dst_zone=d_if)
         if flow is not None:
             yield flow
+            yield from nat_seen(flow, mapped[0] if mapped else ())
     if built or state["reopened"]:
         stats.note(f"{len(built) + len(state['reopened'])} connection(s) were built but not torn down in this "
                    "file; kept as open sessions")

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from ctp.parsers import detect, vpcflow
-from ctp.schema import ParseStats
+from ctp.schema import AddressSeen, ParseStats
 
 HEADER = ("version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes "
           "start end action log-status")
@@ -34,7 +34,9 @@ class VpcFlowTest(unittest.TestCase):
         fmt = detect(path)
         self.assertEqual(fmt, "aws_vpcflow", os.path.basename(path))
         stats = ParseStats(file=os.path.basename(path), fmt=fmt)
-        return list(vpcflow.parse(path, stats)), stats
+        recs = list(vpcflow.parse(path, stats))
+        self.addresses = [(r.ip, r.field, r.src_ip, r.dst_ip) for r in recs if isinstance(r, AddressSeen)]
+        return [r for r in recs if not isinstance(r, AddressSeen)], stats
 
     def assert_https_session(self, flows):
         web = [f for f in flows if f.dst_port == 443]
@@ -152,6 +154,8 @@ class VpcFlowTest(unittest.TestCase):
         self.assertEqual([(f.src_ip, f.dst_ip, f.bytes_in, f.established) for f in flows],
                          [("10.0.1.77", "8.8.8.8", 120, True)])
         self.assertTrue(any("pkt-srcaddr" in n for n in stats.notes))
+        # the NAT gateway's own address, which the records named in srcaddr/dstaddr, stays searchable
+        self.assertEqual(self.addresses, [("10.0.9.9", "nat_src", "10.0.1.77", "8.8.8.8")])
 
     def test_custom_format_without_header_is_counted_not_guessed(self):
         line = "vpc-1 10.0.1.5 52.1.2.3 44321 443 6 840 ACCEPT"

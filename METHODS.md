@@ -140,6 +140,14 @@ their message type: Cisco ASA/FTD messages other than connection build/teardown/
 threat detection), Juniper messages other than RT_FLOW sessions (RT_SCREEN, RT_IDP, sign-ins),
 Suricata event types other than alert and flow (dns, http, tls, anomaly...; DNS answers included),
 Defender DeviceNetworkEvents ActionTypes that are not connections, and rows of other Defender tables.
+The other firewall readers keep the addresses they translate away the same way. Juniper SRX (when
+nat-destination-address differs from destination-address), Cisco ASA/FTD (the mapped address in
+parentheses on a Built message) and F5 (translated_dest_ip, or a pool member behind a virtual server)
+record the session to the real server and index the public address the client used as the address
+before NAT, which also labels the server "Published as"; Juniper nat-source-address, Cisco's mapped
+source and F5 translated_src_ip are indexed as NAT source addresses. AWS VPC records whose
+pkt-srcaddr/pkt-dstaddr replaced srcaddr/dstaddr index the interface-side address (a NAT gateway's or
+EKS node's own address) as a NAT source or destination.
 
 ### Hosts and scanners
 

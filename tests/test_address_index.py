@@ -207,3 +207,64 @@ class EventAddressTests(unittest.TestCase):
             "SELECT DISTINCT unnest(string_split(example, ', ')) FROM read_parquet(?) WHERE role LIKE 'event_%'",
             [self.path]).fetchall()}
         self.assertTrue({"dns", "cloudtrail", "auth"} <= streams, streams)
+
+
+SRX_DNAT = ('<14>1 2026-12-09T10:00:00Z srx1 RT_FLOW - RT_FLOW_SESSION_CLOSE [junos@2636.1.1.1.2.40 '
+            'reason="TCP FIN" source-address="203.0.113.50" source-port="40000" destination-address="198.51.100.60" '
+            'destination-port="443" service-name="junos-https" nat-source-address="203.0.113.50" '
+            'nat-source-port="40000" nat-destination-address="10.2.0.20" nat-destination-port="443" '
+            'protocol-id="6" policy-name="p" source-zone-name="untrust" destination-zone-name="dmz" '
+            'session-id-32="7" packets-from-client="5" bytes-from-client="500" packets-from-server="4" '
+            'bytes-from-server="4000"]\n')
+ASA_NAT = ("Dec  9 10:00:00 asa1 %ASA-6-302013: Built inbound TCP connection 9 for outside:203.0.113.51/40001 "
+           "(203.0.113.51/40001) to dmz:10.2.0.21/443 (198.51.100.61/443)\n"
+           "Dec  9 10:00:05 asa1 %ASA-6-302014: Teardown TCP connection 9 for outside:203.0.113.51/40001 to "
+           "dmz:10.2.0.21/443 duration 0:00:05 bytes 4500 TCP FINs\n"
+           "Dec  9 10:00:06 asa1 %ASA-6-302013: Built outbound TCP connection 10 for outside:93.184.216.34/443 "
+           "(93.184.216.34/443) to inside:10.1.1.40/50000 (198.51.100.62/61000)\n")
+F5_NAT = ('{"acl_rule_name": "r1", "action": "Accept", "date_time": "Dec 09 2026 10:00:00", '
+          '"source_ip": "203.0.113.52", "source_port": "40002", "dest_ip": "198.51.100.63", "dest_port": "443", '
+          '"translated_dest_ip": "10.2.0.22", "translated_dest_port": "8443", "ip_protocol": "TCP", '
+          '"telemetryEventCategory": "AFM"}\n')
+
+
+class NatReaderTests(unittest.TestCase):
+    """Juniper, Cisco and F5 record sessions to the real server; the public address the client used
+    (and a source NAT address) stays searchable and labels the server's bubble."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        src = os.path.join(cls.tmp, "in")
+        os.makedirs(src)
+        for name, body in (("srx.log", SRX_DNAT), ("asa.log", ASA_NAT), ("afm.json", F5_NAT)):
+            with open(os.path.join(src, name), "w") as fh:
+                fh.write(body)
+        out = os.path.join(cls.tmp, "out")
+        run([os.path.join(src, n) for n in sorted(os.listdir(src))], out)
+        cls.path = os.path.join(out, explore.ADDRESSES_FILE)
+        page = open(os.path.join(out, "explorer.html")).read()
+        cls.nodes = {n["id"]: n for n in explore.read_data(page)["nodes"]}
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def roles(self, ip):
+        con = duckdb.connect()
+        return {r: (peer, answered) for r, peer, answered in con.execute(
+            f"SELECT role, peer, answered FROM read_parquet('{self.path}') WHERE ip = ?", [ip]).fetchall()}
+
+    def test_public_addresses_before_nat_are_searchable(self):
+        # the peer is the client that used the public address
+        self.assertEqual(self.roles("198.51.100.60"), {"pre_nat_dst": ("203.0.113.50", 1)})   # Juniper
+        self.assertEqual(self.roles("198.51.100.61"), {"pre_nat_dst": ("203.0.113.51", 1)})   # Cisco
+        self.assertEqual(self.roles("198.51.100.63"), {"pre_nat_dst": ("203.0.113.52", 1)})   # F5 AFM
+
+    def test_cisco_source_nat_address_is_searchable(self):
+        self.assertEqual(set(self.roles("198.51.100.62")), {"nat_src"})
+
+    def test_real_servers_show_their_public_address(self):
+        for host, pub in (("10.2.0.20", "198.51.100.60"), ("10.2.0.21", "198.51.100.61"),
+                          ("10.2.0.22", "198.51.100.63")):
+            self.assertEqual(self.nodes[host].get("pub"), [pub], host)
