@@ -173,3 +173,37 @@ class AddressIndexTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EventAddressTests(unittest.TestCase):
+    """Addresses in the other records readers keep (Zeek logs, Linux logins, CloudTrail) are indexed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        here = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "samples")
+        src = os.path.join(cls.tmp, "in")
+        os.makedirs(src)
+        for name in ("conn.log", "dns.log"):
+            shutil.copy(os.path.join(here, "gootloader_seo_poisoning", name), src)
+        ct = os.path.join(here, "aws_cloudtrail_only")
+        shutil.copy(os.path.join(ct, os.listdir(ct)[0]), src)
+        with open(os.path.join(src, "auth.log"), "w") as fh:
+            fh.write("Dec  9 10:00:00 web01 sshd[123]: Failed password for root from 203.0.113.77 port 51234 ssh2\n")
+        out = os.path.join(cls.tmp, "out")
+        run([os.path.join(src, n) for n in sorted(os.listdir(src))], out)
+        cls.path = os.path.join(out, explore.ADDRESSES_FILE)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def test_linux_login_address(self):
+        rows, _ = address_rows(self.path, "203.0.113.77")
+        self.assertEqual([(r["role"], r["peer"], r["events"], r["example"]) for r in rows], [("event_src", "auth", 1, "auth")])
+
+    def test_zeek_and_cloudtrail_events(self):
+        streams = {s for (s,) in duckdb.execute(
+            "SELECT DISTINCT unnest(string_split(example, ', ')) FROM read_parquet(?) WHERE role LIKE 'event_%'",
+            [self.path]).fetchall()}
+        self.assertTrue({"dns", "cloudtrail", "auth"} <= streams, streams)
