@@ -1535,6 +1535,7 @@ function tip(n, x, y) {
   } else {
     const d = n.d, info = state.mode === 'focus' && n.info && n.id !== state.focus ? n.info : null;
     h = `<b>${esc(d.name || shown(d.id))}</b>${d.name ? ` <span class="m">${esc(shown(d.id))}</span>` : ''}<br>` +
+      (d.pub ? `<span class="m">Published as ${esc(d.pub.join(', '))} (firewall NAT)</span><br>` : '') +
       (COMBINED ? `<span class="m">${esc(netLabel(d))}</span><br>` : '') +
       (telemetryOnly ? '<span class="m">Vulnerability data unavailable; status unknown</span>' :
         d.scanned ? `<span class="pill ${esc(d.pri)}">${esc(d.pri)}</span> worst finding ${esc(d.sev || 'none')}` : '<span class="m">Not in the vulnerability scan</span>') +
@@ -1667,7 +1668,7 @@ function searchWide(q) {
 // the address's card. They are listed, not drawn, so a big report's map stays as it is.
 const ADDR = D.addresses || null;
 const ADDR_URL = (() => { const m = document.querySelector('meta[name="ctp-addresses"]'); return m ? m.content : null; })();
-const ADDR_ROLE = {src: 'source', dst: 'destination', nat_src: 'NAT source', nat_dst: 'NAT destination',
+const ADDR_ROLE = {src: 'source', dst: 'destination', nat_src: 'NAT source', nat_dst: 'NAT destination', pre_nat_dst: 'public address before NAT',
   xff: 'X-Forwarded-For', alert_src: 'IPS alert source', alert_dst: 'IPS alert target',
   gp_public: 'GlobalProtect public address', gp_private: 'GlobalProtect assigned address', log: 'address in a log line'};
 const LOG_ROLES = new Set(['gp_public', 'gp_private', 'log']);
@@ -1768,7 +1769,7 @@ function renderList() {
     if (netFilter && !netFilter.split(',').includes(String(nodes.get(id).d.net ?? 'none'))) return false;
     if (!q) return true;
     const d = nodes.get(id).d, F = D.focus[id];
-    if ((shown(id) + ' ' + d.name + ' ' + d.os + ' ' + netTag(netOf(d)) + ' ' + netLabel(d) + ' ' + F.findings.map(f => f.name + ' ' + f.cves.join(' ')).join(' ')).toLowerCase().includes(q)) return true;
+    if ((shown(id) + ' ' + d.name + ' ' + d.os + ' ' + (d.pub || []).join(' ') + ' ' + netTag(netOf(d)) + ' ' + netLabel(d) + ' ' + F.findings.map(f => f.name + ' ' + f.cves.join(' ')).join(' ')).toLowerCase().includes(q)) return true;
     if (!m) return false;
     if (m(String(shown(id)).toLowerCase())) return true;
     const hit = (wide.q === q && wide.hits.get(id)) || trafficMatch(id, m);   // Cyber Terrain Prioritization's answer counts every match
@@ -2126,7 +2127,9 @@ function renderPanel(id) {
     f.evidence.map(e => `<div class="ev"><span class="tag ${e.c === 'corroborated' ? 'likely' : 'lead'}">${e.c === 'corroborated' ? 'LIKELY' : 'LEAD'}</span> ${esc(e.t)}</div>`).join('') + '</div>').join('');
   p.innerHTML =
     `<div style="display:flex;justify-content:space-between;gap:8px;align-items:start"><div><h2>${esc(d.name ? d.name.split('.')[0] : shown(id))}</h2>` +
-    `<div class="ipline">${esc(shown(id))}${d.name ? ' · ' + esc(d.name) : ''}</div><div class="ipline">${esc(d.os)}</div>` +
+    `<div class="ipline">${esc(shown(id))}${d.name ? ' · ' + esc(d.name) : ''}</div>` +
+    (d.pub ? `<div class="ipline" title="The firewall logged traffic to these public addresses and translated it (destination NAT) to this host">Published as ${esc(d.pub.join(', '))}</div>` : '') +
+    `<div class="ipline">${esc(d.os)}</div>` +
     (COMBINED ? `<div class="ipline net-line">${esc(netLabel(d))} · ${esc((repOf(d).generated || '').slice(0, 10))}</div>` :
       netOf(d) ? `<div class="ipline net-line${netOf(d).cloud ? ' cloud' : ''}">${esc(netTag(netOf(d)))} · ${esc(netOf(d).cidr)}</div>` : '') + `</div>` +
     `<div style="text-align:right">${telemetryOnly ? '<span class="pill">UNKNOWN</span><div class="ipline">No vulnerability data</div>' : `<span class="pill ${esc(d.pri)}">${esc(d.pri)}</span><div class="ipline">score ${d.score}</div>`}` +

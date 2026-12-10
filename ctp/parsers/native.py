@@ -384,7 +384,7 @@ def _paloalto(path, name, fid, base, workdir, con, stats, header):
 
     ts_text = "coalesce(" + ", ".join([f"nullif(trim(c{i}), '')" for i in ts_cols] + ["NULL"]) + ")"
     kind = f"upper(trim(coalesce(nullif({c('type')}, ''), 'TRAFFIC')))"
-    nums = [c(k) for k in ("src_port", "dst_port", "bytes_sent", "bytes_received")]
+    nums = [c(k) for k in ("src_port", "dst_port", "bytes_sent", "bytes_received", "nat_dport")]
     digits = " OR ".join(f"(trim(coalesce({n}, '')) <> '' AND NOT regexp_matches(trim({n}), '{_DIGITS}'))"
                          for n in nums)
     odd, = con.execute(f"""
@@ -398,6 +398,8 @@ def _paloalto(path, name, fid, base, workdir, con, stats, header):
     con.execute(f"ALTER TABLE pr ADD COLUMN src VARCHAR; ALTER TABLE pr ADD COLUMN dst VARCHAR; "
                 f"UPDATE pr SET src = nullif({src_raw}, ''), dst = nullif({dst_raw}, '')")
     _ip_map(con, "pr", ["src", "dst"])
+    if "nat_dst" in idx:
+        _pa_nat_target(con, c)
     ts_us = (f"epoch_us(coalesce(try_strptime({ts_text}, '%Y/%m/%d %H:%M:%S'), "
              f"try_strptime({ts_text}, '%Y-%m-%d %H:%M:%S')))")
     deny = " OR ".join(f"starts_with(lower(trim(coalesce({c('action')}, ''))), '{d}')" for d in DENY_ACTIONS)
@@ -406,7 +408,7 @@ def _paloalto(path, name, fid, base, workdir, con, stats, header):
     port = lambda k: (f"CASE WHEN CAST(nullif(trim({c(k)}), '') AS BIGINT) <= 65535 "
                       f"THEN CAST(nullif(trim({c(k)}), '') AS INTEGER) END")
     alt = [k for k in ALT_FIELDS if k in idx]
-    alt_cols = "".join(f", {c(k)} AS alt_{k}" for k in alt)
+    alt_cols = "".join(f", {c(k)} AS alt_{k}" for k in alt) + (", pr.pre_dst" if "nat_dst" in idx else "")
     r_cte = f"""
         WITH r AS (
             SELECT pr.ln{alt_cols}, {_ip('src', 'ms')} AS src_ip, {_ip('dst', 'md')} AS dst_ip, {ts_us} AS ts_us,
@@ -479,6 +481,25 @@ def _pa_other_types(con, kind: str, header: list[str], name: str, fid: int, work
         write_sightings(con, workdir, out, f"f{fid}_native_logs")
 
 
+def _pa_nat_target(con, c) -> None:
+    """paloalto.nat_target: a row whose NAT Destination IP is an address other than its logged
+    destination (and not 0.0.0.0 / ::) takes it as its destination, and the NAT Destination Port as
+    its port when that is not 0 or empty; the logged destination is kept in ``pre_dst``."""
+    con.execute(f"ALTER TABLE pr ADD COLUMN nd VARCHAR; ALTER TABLE pr ADD COLUMN pre_dst VARCHAR; "
+                f"UPDATE pr SET nd = nullif(trim({c('nat_dst')}), '')")
+    _ip_map(con, "pr", ["src", "dst", "nd"])
+    canon = lambda col: (f"CASE WHEN regexp_matches({col}, '{_IPV4}') THEN {col} "
+                         f"ELSE (SELECT ip FROM ipmap WHERE raw = pr.{col}) END")
+    nport = f"CAST(nullif(trim({c('nat_dport')}), '') AS BIGINT)"
+    set_port = (f", {c('dst_port')} = CASE WHEN {nport} BETWEEN 1 AND 65535 THEN trim({c('nat_dport')}) "
+                f"ELSE {c('dst_port')} END") if c('nat_dport').startswith("c") else ""
+    con.execute(f"""
+        UPDATE pr SET pre_dst = {canon('dst')}, dst = {canon('nd')}{set_port}
+        WHERE {canon('dst')} IS NOT NULL AND {canon('nd')} IS NOT NULL AND {canon('nd')} NOT IN ('0.0.0.0', '::')
+              AND {canon('nd')} <> {canon('dst')}""")
+    _ip_map(con, "pr", ["src", "dst"])
+
+
 def _pa_sightings(con, r_cte: str, alt: list[str], name: str, fid: int, workdir: str) -> None:
     """The NAT / X-Forwarded-For addresses of the TRAFFIC rows kept, as paloalto.alt_addresses
     gives them: each comma-separated part an address, none equal to the session's own source or
@@ -488,6 +509,9 @@ def _pa_sightings(con, r_cte: str, alt: list[str], name: str, fid: int, workdir:
         f"generate_subscripts(string_split(alt_{k}, ','), 1) AS part FROM r "
         f"WHERE src_ip IS NOT NULL AND dst_ip IS NOT NULL AND trim(coalesce(alt_{k}, '')) <> ''"
         for i, k in enumerate(alt))
+    if "nat_dst" in alt:              # the logged destination of a row that took its NAT destination
+        parts = ("SELECT ln, -1 AS col, 'pre_nat_dst' AS field, pre_dst AS raw, 1 AS part FROM r "
+                 "WHERE src_ip IS NOT NULL AND dst_ip IS NOT NULL AND pre_dst IS NOT NULL UNION ALL " + parts)
     con.execute(f"CREATE OR REPLACE TEMP TABLE pa_alt AS {r_cte} {parts}")
     _ip_map(con, "pa_alt", ["raw"])
     out = os.path.join(workdir, SIGHTINGS_DIR)

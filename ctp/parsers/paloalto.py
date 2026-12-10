@@ -18,7 +18,7 @@ SYSLOG_OFFSETS = {
     # PAN-OS syslog Traffic format: NAT Source IP and NAT Destination IP follow the session's
     # addresses; XFF Address is field 75 (Type is field 3) in current PAN-OS. Older formats end
     # before it, and a value that is not an address is skipped, so a shorter line loses nothing.
-    "nat_src": 6, "nat_dst": 7, "xff": 72,
+    "nat_src": 6, "nat_dst": 7, "nat_dport": 24, "xff": 72,
 }
 HEADER_ALIASES = {
     "ts": ["start_time", "generate_time", "receive_time", "time_logged"],
@@ -38,6 +38,7 @@ HEADER_ALIASES = {
     "severity": ["severity"],
     "nat_src": ["nat_source_ip", "nat_source_address", "nat_src_ip", "natsrc"],
     "nat_dst": ["nat_destination_ip", "nat_destination_address", "nat_dst_ip", "natdst"],
+    "nat_dport": ["nat_destination_port", "nat_dst_port", "natdport"],
     "xff": ["xff_address", "x-forwarded-for_ip", "x-forwarded-for", "xff_ip", "xff"],
 }
 # Columns that hold an address of the session besides its source and destination (AddressSeen)
@@ -62,11 +63,27 @@ GP_HEADERS = {"ts": ["generate_time", "generated_time", "receive_time"], "event"
 LINE_KEPT = 500             # characters of a log line kept with its addresses
 
 
+def nat_target(get, dst: str) -> tuple[str, str | None]:
+    """(the session's real destination, the logged one when they differ). PAN-OS logs a session's
+    addresses before NAT, so inbound traffic to a published server names the firewall's public
+    address; the NAT Destination IP is the server it reached, which is the host that matters."""
+    nat = clean_ip(get("nat_dst"))
+    if nat is None or nat in ("0.0.0.0", "::") or nat == dst:
+        return dst, None
+    return nat, dst
+
+
+def _nat_port(get, port):
+    nat = clean_port(get("nat_dport"))
+    return nat if nat else port              # 0 or empty: the port was not translated
+
+
 def _flow(get, stats: ParseStats) -> Flow | None:
     src, dst = clean_ip(get("src_ip")), clean_ip(get("dst_ip"))
     if not src or not dst:
         stats.drop("missing or invalid IP")
         return None
+    dst, pre = nat_target(get, dst)
     action_raw = (get("action") or "").strip().lower()
     action = "deny" if action_raw.startswith(DENY_ACTIONS) else "allow"
     b_out, b_in = count(get("bytes_sent")), count(get("bytes_received"))
@@ -75,7 +92,8 @@ def _flow(get, stats: ParseStats) -> Flow | None:
         stats.note("some rows had no parseable timestamp (kept, untimed)")
     return Flow(
         ts=ts, src_ip=src, dst_ip=dst,
-        src_port=clean_port(get("src_port")), dst_port=clean_port(get("dst_port")),
+        src_port=clean_port(get("src_port")),
+        dst_port=_nat_port(get, clean_port(get("dst_port"))) if pre else clean_port(get("dst_port")),
         proto=clean_proto(get("proto")), action=action,
         established=action == "allow" and (b_in > 0 or get("bytes_received") is None),
         bytes_out=b_out, bytes_in=b_in, app=(get("app") or "").strip(),
@@ -86,8 +104,15 @@ def _flow(get, stats: ParseStats) -> Flow | None:
 
 def alt_addresses(get, flow: Flow):
     """AddressSeen for each NAT / X-Forwarded-For address of a session that is not already its
-    source or destination (PAN-OS writes 0.0.0.0 when no NAT was done)."""
+    source or destination (PAN-OS writes 0.0.0.0 when no NAT was done). When the destination was
+    taken from the NAT Destination IP, the logged (pre-NAT) destination comes first."""
     seen = {flow.src_ip, flow.dst_ip}
+    pre = nat_target(get, clean_ip(get("dst_ip")) or "")[1]
+    if pre:
+        seen.add(pre)
+        yield AddressSeen(ts=flow.ts, ip=pre, field="pre_nat_dst", src_ip=flow.src_ip, dst_ip=flow.dst_ip,
+                          dst_port=flow.dst_port, proto=flow.proto, action=flow.action,
+                          established=flow.established)
     for key in ALT_FIELDS:
         raw = get(key)
         if not raw:
@@ -144,7 +169,9 @@ def _threat(get, stats: ParseStats) -> ThreatEvent | None:
     if not src or not dst:
         stats.drop("missing or invalid IP")
         return None
-    return ThreatEvent(ts=parse_ts(get("ts")), src_ip=src, dst_ip=dst, dst_port=clean_port(get("dst_port")),
+    dst, pre = nat_target(get, dst)
+    port = clean_port(get("dst_port"))
+    return ThreatEvent(ts=parse_ts(get("ts")), src_ip=src, dst_ip=dst, dst_port=_nat_port(get, port) if pre else port,
                        name=(get("threat") or "unnamed threat").strip(), severity=(get("severity") or "").strip().lower(),
                        action=(get("action") or "alert").strip().lower())
 
