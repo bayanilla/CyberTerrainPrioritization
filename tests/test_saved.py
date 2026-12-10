@@ -186,6 +186,29 @@ class SavedRunTests(unittest.TestCase):
             self.assertEqual(search(q.replace(" ", "%20"))[0], 400, q)
         self.assertEqual(self.request("GET", here + "contacts/" + "0" * 32 + "/search/" + hidden)[0], 404)
 
+    def test_reopened_explorer_searches_every_address(self):
+        # Every address the run logged, a host on the map or not, is searched through the server with
+        # its outcomes; one address's rows come back on their own; anything not IP-shaped is refused.
+        here = self.opened(self.out)
+        page = self.request("GET", here + "explorer.html")[1]
+        where = re.search(r'<meta name="ctp-addresses" content="(contacts/[0-9a-f]{32}/)">', page)[1]
+        import duckdb
+        ip, sessions = duckdb.sql(
+            f"SELECT ip, sum(sessions) FROM read_parquet('{os.path.join(self.out, explore.ADDRESSES_FILE)}') "
+            "GROUP BY ip ORDER BY 2 DESC, ip LIMIT 1").fetchone()
+        status, body, resp = self.request("GET", here + where + "addrs/" + ip, headers={"Origin": "null"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(resp.getheader("Access-Control-Allow-Origin"), "null")
+        hit, = json.loads(body)["addresses"]
+        self.assertEqual((hit["ip"], hit["sessions"]), (ip, sessions))
+        self.assertEqual(hit["sessions"], hit["answered"] + hit["refused"] + hit["denied"] + hit["no_reply"])
+        rows = json.loads(self.request("GET", here + where + "addr/" + ip)[1])
+        self.assertEqual(sum(r["sessions"] for r in rows["rows"]), sessions)
+        for q in ("abc", "x' OR 1=1", "1.2.3.4/40"):
+            self.assertEqual(self.request("GET", here + where + "addrs/" + q.replace(" ", "%20"))[0], 400, q)
+        self.assertEqual(self.request("GET", here + where + "addr/nope")[0], 400)
+        self.assertEqual(self.request("GET", here + "contacts/" + "0" * 32 + "/addrs/" + ip)[0], 404)
+
     def test_bad_folders_are_refused_with_a_reason(self):
         res = json.loads(self.results)
 

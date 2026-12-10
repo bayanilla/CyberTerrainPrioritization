@@ -31,7 +31,7 @@ skipped. Zeek and Palo Alto files can be plain or `.gz`.
 | Alerts | Zeek `notice.log` (TSV or JSON) | Notices about hosts become IPS/IDS alerts used as exploitation evidence. `CaptureLoss::` notices and `capture_loss.log` are a sensor-quality signal instead: the reports warn when Zeek estimated 1% or more packet loss. Zeek's bookkeeping logs (`loaded_scripts`, `stats`, `packet_filter`, `reporter`, ...) are skipped. |
 | Context | Other Zeek streams (TSV or JSON, including `.log.gz`) | `#path` identifies TSV streams; JSON uses `_path` or the filename. DNS, HTTP, SMTP, files, custom streams and others are preserved in `normalized/zeek_events.jsonl` with typed fields and per-stream counts. They do not create extra sessions. |
 | Industrial telemetry | Zeek Modbus, DNP3, BACnet, S7, EtherNet/IP, CIP, OPC UA logs | Preserved in `normalized/ot_events.jsonl` with protocol, operation, endpoints and direction when available. Observed operations do not become alerts automatically. |
-| Telemetry + alerts | Palo Alto TRAFFIC and THREAT logs | Web UI / Panorama CSV export (header row) or raw syslog CSV in PAN-OS field order. Zones `untrust/outside/internet/external/wan` count as external. Timestamps are assumed UTC. Each row takes the first time column that has a value (Start Time, Generate Time, Receive Time, Time Logged), so THREAT rows with an empty Start Time keep their time. |
+| Telemetry + alerts | Palo Alto TRAFFIC and THREAT logs | Web UI / Panorama CSV export (header row) or raw syslog CSV in PAN-OS field order. Zones `untrust/outside/internet/external/wan` count as external. Timestamps are assumed UTC. Each row takes the first time column that has a value (Start Time, Generate Time, Receive Time, Time Logged), so THREAT rows with an empty Start Time keep their time. NAT Source IP, NAT Destination IP and X-Forwarded-For go to the address index (below). Other PAN-OS log types (GlobalProtect, System, Config, User-ID, Decryption, HIP Match, ...) are not sessions: GlobalProtect public and assigned addresses are read from their fields, any other address on such a line is found by pattern, and both go to the address index. |
 | Telemetry + alerts + context | Zui / Brim export (JSON array or JSON lines, plain or `.gz`) | Records tagged by `_path` are read like Zeek JSON (nested `id` objects, ISO times); brimcap's Suricata `alert` records become alerts. |
 | Telemetry + alerts | Suricata EVE JSON | `flow` events become sessions, `alert` events become alerts. A TCP flow Suricata joined mid-stream with a service port (below 1024) as the client and a high port as the server is turned round, as Zeek does, so a server's reply is not read as an inbound session. |
 | Telemetry | AWS VPC Flow Logs (plain or `.gz`, Parquet) | With a header line in any field order, the default version 2 format with no header, CloudWatch exports (`@message` CSV, NDJSON, export-to-S3 lines), Athena CSV, and local Parquet files. AWS logs each direction separately, per interface and capture window; the records of one session are joined (an idle gap over 15 minutes starts a new one) so a reply is not read as a new session and the reply's bytes count as received. The client is the side sending SYN (`tcp-flags`), else the side not on the service port. A session is completed when an accepted reply was logged (SYN-ACK, or more than one reply packet); a reply that is only a reset is *refused by the host*. Files with only one direction keep the old reading (ACCEPT = completed). `pkt-srcaddr`/`pkt-dstaddr` are preferred, so NAT gateway and EKS pod traffic keeps its real endpoints. `NODATA`/`SKIPDATA` records are counted. A custom format with no header line cannot be read. |
@@ -118,6 +118,22 @@ paragraphs and saves a short overview (a source preview, not an AI brief); see
 [outbound network use](#privacy-and-outbound-network-use). `--no-article-preview` skips fetching;
 `--article-preview-cache previews.json` reuses saved overviews offline. The legacy `--ioc-archive`
 flag remains available.
+
+### Every address seen (address index)
+
+Hosts and the Explorer's lists cover traffic where one end is an internal host. An address that
+never met one (both ends outside, for example traffic to a published server logged before NAT or a
+scan of the firewall's own public address; a probe of an internal address that never answered; a
+NAT or X-Forwarded-For address; an address only in a GlobalProtect, System or other non-traffic
+line) is still kept: `normalized/addresses.parquet` has one row per address, the column or log it
+was in (source, destination, NAT source/destination, X-Forwarded-For, IPS alert source/target,
+GlobalProtect public/assigned address, address in a log line), and the address on the other end
+(or the log type), with sessions counted by outcome: answered (allowed and the other side
+replied), refused (the host reset it), denied (a firewall or IPS stopped it) and no reply
+(allowed, but nothing came back), IPS alerts, log lines with one example line, destination ports
+and first/last seen. The Explorer's search lists the matching addresses under the hosts and opens
+an address's card on a click; they are listed, not drawn. A page carries the index when it has at
+most 25,000 rows (`CTP_EXPLORER_ADDRESS_ROWS`); a larger one is searched through the upload server.
 
 ### Hosts and scanners
 

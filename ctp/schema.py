@@ -52,6 +52,26 @@ class ThreatEvent:
 
 
 @dataclass(slots=True)
+class AddressSeen:
+    """An address a firewall logged on a session besides its source and destination (the NAT
+    source or destination, or an X-Forwarded-For address), or in a log line that is not a session
+    (GlobalProtect, System, Config, User-ID, ...). Kept for the address index
+    (normalized/addresses.parquet) so every logged address can be searched; it is not a flow."""
+    ts: datetime | None
+    ip: str
+    field: str                   # nat_src | nat_dst | xff, or for log lines: gp_public | gp_private | log
+    src_ip: str                  # the session as logged ("" for a log line)
+    dst_ip: str
+    dst_port: int | None
+    proto: str
+    action: str = "allow"        # the session's action and outcome, as on its Flow
+    established: bool = True
+    source: str = ""
+    log_type: str = ""           # a log line's type (GLOBALPROTECT, SYSTEM, ...) and the line itself
+    line: str = ""
+
+
+@dataclass(slots=True)
 class ZeekEvent:
     """A Zeek record from a stream other than conn or notice.
 

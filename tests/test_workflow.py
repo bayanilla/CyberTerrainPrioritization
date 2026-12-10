@@ -111,7 +111,7 @@ class ParserTests(Base):
         self.assertEqual(len(ds.flows), 1)
         f = ds.flows[0]
         self.assertEqual((f.src_ip, f.dst_ip, f.dst_port, f.action, f.src_zone), ("203.0.113.9", "10.1.1.5", 443, "allow", "untrust"))
-        self.assertEqual(ds.stats[0].dropped["SYSTEM log type not used"], 1)
+        self.assertEqual(ds.stats[0].dropped["SYSTEM log: addresses indexed, not read as traffic"], 1)
 
     def test_paloalto_csv_threat_rows_take_receive_time(self):
         # web UI exports leave Start Time empty on THREAT rows; Receive Time is the alert's time

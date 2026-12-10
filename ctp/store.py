@@ -44,6 +44,29 @@ _CSV_TYPES = {"ord": "BIGINT", "ts_us": "BIGINT", "src_ip": "VARCHAR", "dst_ip":
               "established": "BOOLEAN", "bytes_out": "BIGINT", "bytes_in": "BIGINT", "app": "VARCHAR",
               "src_zone": "VARCHAR", "dst_zone": "VARCHAR", "source": "VARCHAR", "sensor": "VARCHAR",
               "fid": "INTEGER", "day": "VARCHAR"}
+# NAT and X-Forwarded-For addresses of sessions (schema.AddressSeen), spooled by PartWriter and the
+# native Palo Alto reader into SIGHTINGS_DIR, read only to build the address index.
+SIGHTINGS_DIR = "sightings_parquet"
+SIGHTING_COLUMNS = {"ts_us": "BIGINT", "ip": "VARCHAR", "field": "VARCHAR", "src_ip": "VARCHAR",
+                    "dst_ip": "VARCHAR", "dst_port": "INTEGER", "proto": "VARCHAR", "action": "VARCHAR",
+                    "established": "BOOLEAN", "source": "VARCHAR", "log_type": "VARCHAR", "line": "VARCHAR"}
+# How each session ended, as the address index counts it: answered (allowed, and the other side
+# replied), refused (the host itself reset it, Zeek REJ), denied (a firewall or IPS stopped it),
+# no reply (allowed, but nothing came back).
+OUTCOME_SQL = {
+    "answered": "action = 'allow' AND established",
+    "refused": "action = 'reject'",
+    "denied": "action NOT IN ('allow', 'reject')",
+    "no_reply": "action = 'allow' AND NOT established",
+}
+# One row per (address, the column it was logged in, the address on the other end):
+ADDRESS_ROLES = {"src": "source", "dst": "destination", "nat_src": "NAT source", "nat_dst": "NAT destination",
+                 "xff": "X-Forwarded-For", "alert_src": "IPS alert source", "alert_dst": "IPS alert target",
+                 "gp_public": "GlobalProtect public address", "gp_private": "GlobalProtect assigned address",
+                 "log": "address in a log line"}
+ADDRESS_PORTS = 20         # destination ports kept per row
+
+
 # Columns read back into Flow objects, in Flow field order.
 FLOW_SELECT = ("ts, src_ip, dst_ip, dst_port, proto, src_port, action, established, "
                "bytes_out, bytes_in, app, src_zone, dst_zone, source")
@@ -403,6 +426,53 @@ class Store:
                   ORDER BY c.host, c.side, c.rank)
             TO '{_q(path)}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 100000)""")
 
+    def write_address_index(self, path: str, threats=()) -> int:
+        """Write normalized/addresses.parquet: every address the run saw in any column a reader
+        keeps (source, destination, NAT source and destination, X-Forwarded-For, IPS alert ends),
+        whether or not anything answered and whether or not either end is internal. One row per
+        (ip, role, peer) with session counts by outcome, up to ADDRESS_PORTS destination ports and
+        first/last seen; sorted by address, so a lookup reads only the row groups that hold it.
+        Returns the number of rows."""
+        outcome = ", ".join(f"count(*) FILTER ({w}) AS {k}" for k, w in OUTCOME_SQL.items())
+        ports = (f"list_slice(list_sort(list(DISTINCT dst_port) FILTER (dst_port IS NOT NULL)), 1, {ADDRESS_PORTS}) AS ports, "
+                 f"min(ts) AS first, max(ts) AS last")
+        none = "CAST(0 AS BIGINT) AS events, CAST(NULL AS VARCHAR) AS example"
+        agg = f"count(*) AS sessions, {outcome}, CAST(0 AS BIGINT) AS alerts, {ports}, {none}"
+        zero = ", ".join(f"CAST(0 AS BIGINT) AS {k}" for k in ("sessions", *OUTCOME_SQL))
+        pairs = f"SELECT src_ip, dst_ip, {agg} FROM flows WHERE src_ip <> dst_ip GROUP BY ALL"
+        sql = ["SELECT src_ip AS ip, 'src' AS role, dst_ip AS peer, * EXCLUDE (src_ip, dst_ip) FROM pairs",
+               "SELECT dst_ip, 'dst', src_ip, * EXCLUDE (src_ip, dst_ip) FROM pairs"]
+        sdir = os.path.join(self.dir, SIGHTINGS_DIR)
+        if _has_parquet(sdir):
+            seen = (f"(SELECT DISTINCT ts_us, ip, field, src_ip, dst_ip, dst_port, proto, action, established, "
+                    f"log_type, line, make_timestamp(ts_us) AS ts "
+                    f"FROM read_parquet('{_q(os.path.join(sdir, '*.parquet'))}', union_by_name = true))")
+            sql.append(f"""
+                SELECT ip, field, CASE field WHEN 'nat_dst' THEN src_ip ELSE dst_ip END AS peer, {agg}
+                FROM {seen} WHERE field IN ('nat_src', 'nat_dst', 'xff') GROUP BY ALL""")
+            # log lines that are not sessions: counted as events, the peer is the other GlobalProtect
+            # address or the log type, and one line is kept as an example
+            sql.append(f"""
+                SELECT ip, field, CASE WHEN field = 'log' OR coalesce(src_ip, '') = '' THEN log_type ELSE src_ip END,
+                       {zero}, CAST(0 AS BIGINT) AS alerts,
+                       CAST([] AS INTEGER[]), min(ts), max(ts), count(*), min(line)
+                FROM {seen} WHERE field NOT IN ('nat_src', 'nat_dst', 'xff') GROUP BY ALL""")
+        alerts = [(t.src_ip, t.dst_ip, t.dst_port, naive(t.ts), bool(t.blocked)) for t in threats
+                  if t.src_ip and t.dst_ip and t.src_ip != t.dst_ip]
+        self.insert_rows("addr_alerts", {"src_ip": "VARCHAR", "dst_ip": "VARCHAR", "dst_port": "INTEGER",
+                                         "ts": "TIMESTAMP", "blocked": "BOOLEAN"}, alerts)
+        if alerts:
+            a = (f"CAST(0 AS BIGINT) AS sessions, CAST(0 AS BIGINT) AS answered, CAST(0 AS BIGINT) AS refused, "
+                 f"count(*) FILTER (blocked) AS denied, CAST(0 AS BIGINT) AS no_reply, count(*) AS alerts, {ports}, {none}")
+            sql.append(f"SELECT src_ip, 'alert_src', dst_ip, {a} FROM addr_alerts GROUP BY ALL")
+            sql.append(f"SELECT dst_ip, 'alert_dst', src_ip, {a} FROM addr_alerts GROUP BY ALL")
+        self.con.execute(f"""
+            COPY (WITH pairs AS ({pairs})
+                  SELECT * FROM ({" UNION ALL ".join(sql)}) ORDER BY ip, role, sessions DESC, events DESC, peer)
+            TO '{_q(path)}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 100000)""")
+        self.con.execute("DROP TABLE IF EXISTS addr_alerts")
+        return int(self.con.execute(f"SELECT count(*) FROM read_parquet('{_q(path)}')").fetchone()[0])
+
     def flow_span(self) -> tuple[int, datetime | None, datetime | None]:
         """(timed flows between two addresses, first, last)."""
         row = self.con.execute("SELECT count(*), min(ts), max(ts) FROM flows "
@@ -499,11 +569,9 @@ def contact_rows(path: str, host: str) -> list[tuple]:
     finally:
         con.close()
 
-def contact_search(path: str, query: str, limit: int = 5000) -> tuple[list[tuple], bool]:
-    """Hosts whose full Explorer lists (contacts file) hold an address matching ``query``: a full IP
-    exactly, a partial one from its start, or a.b.c.d/n any IPv4 address in that range. Each row is
-    (host, side of its first match, that address, number of matches), the host's outside addresses
-    ('a') before its internal peers ('p'). Also says whether more than ``limit`` hosts matched."""
+def _ip_where(query: str) -> tuple[str, list]:
+    """SQL condition on column ``ip`` for an address search: a full IP exactly, a partial one from
+    its start, or a.b.c.d/n any IPv4 address in that range."""
     cidr = re.fullmatch(r"(\d{1,3}(?:\.\d{1,3}){3})/(\d{1,2})", query)
     if cidr:
         octets, bits = [int(o) for o in cidr[1].split(".")], int(cidr[2])
@@ -517,6 +585,15 @@ def contact_search(path: str, query: str, limit: int = 5000) -> tuple[list[tuple
         where, args = "lower(ip) = ?", [query]
     else:
         where, args = "starts_with(lower(ip), ?)", [query]
+    return where, args
+
+
+def contact_search(path: str, query: str, limit: int = 5000) -> tuple[list[tuple], bool]:
+    """Hosts whose full Explorer lists (contacts file) hold an address matching ``query``: a full IP
+    exactly, a partial one from its start, or a.b.c.d/n any IPv4 address in that range. Each row is
+    (host, side of its first match, that address, number of matches), the host's outside addresses
+    ('a') before its internal peers ('p'). Also says whether more than ``limit`` hosts matched."""
+    where, args = _ip_where(query)
     con = db.connect()
     try:
         con.execute("SET threads = 2")
@@ -527,6 +604,57 @@ def contact_search(path: str, query: str, limit: int = 5000) -> tuple[list[tuple
     finally:
         con.close()
     return rows[:limit], len(rows) > limit
+
+
+def address_search(path: str, query: str, limit: int = 200) -> tuple[list[dict], bool]:
+    """Addresses in the address index (Store.write_address_index) matching ``query`` (as in
+    contact_search), each summed over its rows: sessions by outcome, IPS alerts, the roles it was
+    logged in, how many addresses it was seen with, first and last seen. Busiest first; also says
+    whether more than ``limit`` addresses matched."""
+    where, args = _ip_where(query)
+    where = where.replace("lower(ip)", "ip")     # stored canonical (lower case); lets row groups be skipped
+    con = db.connect()
+    try:
+        con.execute("SET threads = 2")
+        rows = con.execute(
+            f"SELECT ip, sum(sessions), sum(answered), sum(refused), sum(denied), sum(no_reply), sum(alerts), sum(events), "
+            f"list(DISTINCT role ORDER BY role), count(DISTINCT peer), min(first), max(last) "
+            f"FROM read_parquet(?) WHERE {where} GROUP BY ip "
+            f"ORDER BY sum(sessions) + sum(alerts) + sum(events) DESC, ip LIMIT ?", [path, *args, limit + 1]).fetchall()
+    finally:
+        con.close()
+    keys = ("ip", "sessions", "answered", "refused", "denied", "no_reply", "alerts", "events", "roles", "peers",
+            "first", "last")
+    out = [dict(zip(keys, (int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v for v in r)))
+           for r in rows[:limit]]
+    for o in out:
+        o["first"], o["last"] = _iso(o["first"]), _iso(o["last"])
+    return out, len(rows) > limit
+
+
+def address_rows(path: str, ip: str, limit: int = 2000) -> tuple[list[dict], int]:
+    """Every row of one address in the address index, busiest first (at most ``limit``), and how
+    many rows it has."""
+    con = db.connect()
+    try:
+        con.execute("SET threads = 2")
+        total = con.execute("SELECT count(*) FROM read_parquet(?) WHERE ip = ?", [path, ip]).fetchone()[0]
+        rows = con.execute(
+            "SELECT role, peer, sessions, answered, refused, denied, no_reply, alerts, events, ports, first, last, example "
+            "FROM read_parquet(?) WHERE ip = ? ORDER BY sessions + alerts + events DESC, role, peer LIMIT ?",
+            [path, ip, limit]).fetchall()
+    finally:
+        con.close()
+    keys = ("role", "peer", "sessions", "answered", "refused", "denied", "no_reply", "alerts", "events", "ports",
+            "first", "last", "example")
+    out = [dict(zip(keys, r)) for r in rows]
+    for o in out:
+        o["first"], o["last"] = _iso(o["first"]), _iso(o["last"])
+    return out, int(total)
+
+
+def _iso(ts) -> str | None:
+    return utc(ts).isoformat(timespec="seconds").replace("+00:00", "Z") if ts is not None else None
 
 
 # Per (source, destination) rollup columns read into explore._Pair: sessions, completed, blocked,
@@ -649,6 +777,7 @@ class PartWriter:
         self.dir, self.fid, self.batch_size = workdir, fid, batch_size
         self.con = None
         self.flows, self.events = [], {"zeek_events": [], "ot_events": [], "cloud_events": [], "host_events": []}
+        self.sightings: list[tuple] = []
         self.n_flows = self.n_events = 0
         self.base = fid << FID_SHIFT
         self._batch = 0
@@ -697,6 +826,19 @@ class PartWriter:
                                         "src_ip": e.src_ip, "dst_ip": e.dst_ip, "source": e.source,
                                         "fields": e.fields})
 
+    def add_sighting(self, a) -> None:
+        """A NAT or X-Forwarded-For address of a session (AddressSeen), for the address index."""
+        self.sightings.append(sighting_row(a))
+        if len(self.sightings) >= self.batch_size:
+            self._flush_sightings()
+
+    def _flush_sightings(self):
+        if not self.sightings:
+            return
+        self._batch += 1
+        write_sightings(self._con(), self.dir, self.sightings, f"f{self.fid}_{self._batch}")
+        self.sightings = []
+
     def _add_event(self, name, row):
         self.events[name].append(row)
         self.counts[name] += 1
@@ -734,6 +876,7 @@ class PartWriter:
         """Write what is left and release the connection."""
         try:
             self._flush_flows()
+            self._flush_sightings()
             for name in self.events:
                 self._flush_events(name)
         finally:
@@ -830,6 +973,29 @@ def write_csv_rows(fh, rows) -> None:
         fh.seek(start)
         fh.truncate()
         fh.writelines(csv_lines(rows))
+
+
+def sighting_row(a) -> tuple:
+    """An AddressSeen as a row in SIGHTING_COLUMNS order."""
+    return (_us(a.ts), a.ip, a.field, a.src_ip, a.dst_ip, a.dst_port, a.proto, a.action, bool(a.established),
+            a.source, a.log_type, a.line)
+
+
+def write_sightings(con, workdir: str, rows: list[tuple], name: str) -> None:
+    """Write sighting rows (SIGHTING_COLUMNS order) to ``sightings_parquet/<name>.parquet``."""
+    out = os.path.join(workdir, SIGHTINGS_DIR)
+    os.makedirs(out, exist_ok=True)
+    tmp = os.path.join(workdir, f"sightings_{name}.csv")
+    with open(tmp, "w", newline="", encoding="utf-8") as fh:
+        csv.writer(fh).writerows(rows)
+    try:
+        cols = ", ".join(f"'{k}': '{v}'" for k, v in SIGHTING_COLUMNS.items())
+        con.execute(
+            f"COPY (SELECT * FROM read_csv('{_q(tmp)}', columns={{{cols}}}, header=false, delim=',', "
+            f"quote='\"', escape='\"', nullstr='', auto_detect=false, max_line_size=16777216)) "
+            f"TO '{_q(os.path.join(out, name + '.parquet'))}' (FORMAT parquet)")
+    finally:
+        os.remove(tmp)
 
 
 def write_flow_parquet(con, workdir: str, rows: list[tuple], name: str) -> None:

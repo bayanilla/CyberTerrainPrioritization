@@ -8,7 +8,8 @@ import html
 import json
 import os
 
-from .. import cases, explore, saved
+from .. import cases, explore, saved, store
+from ..parsers._util import clean_ip
 from ..article_brief import generate_article_briefs
 from ..llm import Analyst, LLMConfig, LLMError, load_results, log_qa, write_brief
 from ..radar import RadarError, lookup as radar_lookup
@@ -147,13 +148,26 @@ def contacts_file(run_dir: str, marker: dict | None) -> str | None:
     return saved.source_file(marker, explore.CONTACTS_FILE.replace(os.sep, "/")) if marker is not None else None
 
 
+def addresses_file(run_dir: str, marker: dict | None) -> str | None:
+    """The run's address index (normalized/addresses.parquet): its own, or the original folder's."""
+    own = os.path.join(run_dir, explore.ADDRESSES_FILE)
+    if os.path.isfile(own):
+        return own
+    return saved.source_file(marker, explore.ADDRESSES_FILE.replace(os.sep, "/")) if marker is not None else None
+
+
+ADDRESSES_META = '<meta name="ctp-addresses" content="{}">'
+
+
 def explorer_page(req, run_id: str, run_dir: str, marker, target: str, headers):
     if os.path.getsize(target) > MAX_INJECT:
         return req.send_file(target, headers)
     with open(target, "rb") as fh:
         page = fh.read()
     where = f"contacts/{contacts_token(req.app, run_id)}/" if contacts_file(run_dir, marker) else ""
+    addr = f"contacts/{contacts_token(req.app, run_id)}/" if addresses_file(run_dir, marker) else ""
     page = page.replace(b"<head>", b"<head>" + CONTACTS_META.format(where).encode()
+                        + ADDRESSES_META.format(addr).encode()
                         + explorer_pin.head(req, run_id, marker), 1)   # pin to case, for an open case's run
     req.send(200, page, "text/html; charset=utf-8", headers)
 
@@ -169,6 +183,9 @@ def contacts(req, run_id: str, run_dir: str, marker, rest: str):
     if req.headers.get("Origin") == "null":       # a reopened report's page, in its opaque origin
         headers.update({"Access-Control-Allow-Origin": "null", "Access-Control-Allow-Credentials": "true",
                         "Vary": "Origin"})
+    for prefix in ("addrs/", "addr/"):          # the address index: search, then one address's rows
+        if host.startswith(prefix):
+            return _addresses(req, run_dir, marker, prefix, host[len(prefix):], headers)
     path = contacts_file(run_dir, marker)
     if not path:
         return req.send(404, "This report has no full host lists (it was saved without full copies of the flows).",
@@ -188,6 +205,33 @@ def contacts(req, run_id: str, run_dir: str, marker, rest: str):
     req.send(200, json.dumps(lists, separators=(",", ":"), default=str), "application/json", headers)
 
 
+def _addresses(req, run_dir, marker, prefix, query, headers):
+    """GET .../addrs/<query>: addresses in the run's address index matching an IP, its start or a
+    range, with their outcomes. GET .../addr/<ip>: every row of one address."""
+    path = addresses_file(run_dir, marker)
+    if not path:
+        return req.send(404, "This report has no address index (it was made before addresses were indexed).",
+                        "text/plain", headers)
+    query = query.strip().lower()
+    try:
+        if prefix == "addrs/":
+            if not (explore.SEARCH_QUERY.fullmatch(query) and any(ch.isdigit() for ch in query)):
+                raise ValueError("search for an IP address, the start of one, or a.b.c.d/n")
+            found, more = store.address_search(path, query)
+            body = {"query": query, "addresses": found, "more": more}
+        else:
+            ip = clean_ip(query)
+            if ip is None:
+                raise ValueError("not an IP address")
+            rows, total = store.address_rows(path, ip)
+            body = {"ip": ip, "rows": rows, "total": total}
+    except ValueError as exc:
+        return req.send(400, str(exc), "text/plain", headers)
+    except Exception as exc:                       # a damaged or unreadable file
+        return req.send(500, f"The address index could not be read ({type(exc).__name__}).", "text/plain", headers)
+    return req.send(200, json.dumps(body, separators=(",", ":"), default=str), "application/json", headers)
+
+
 def index(req, run_id: str, run_dir: str):
     if not os.path.isdir(run_dir):
         return req.send_text(404, "Not found")
@@ -205,6 +249,7 @@ def index(req, run_id: str, run_dir: str):
              (("Normalized findings (CSV; unavailable)" if telemetry_only else "Normalized findings (CSV)"), "normalized/findings.csv"),
              ("IPS/IDS alerts (CSV)", "normalized/threats.csv"),
              ("Probed addresses that never answered (CSV)", "normalized/probed_addresses.csv"),
+             ("Every address seen, with outcomes (Parquet)", "normalized/addresses.parquet"),
              ("Zeek stream events (JSONL)", "normalized/zeek_events.jsonl"),
              ("Industrial protocol events (JSONL)", "normalized/ot_events.jsonl"),
              ("Executive summary (Markdown)", "executive_summary.md"),

@@ -1658,6 +1658,108 @@ function searchWide(q) {
       .then(() => { if (wide.q === q && $('search').value.trim().toLowerCase() === q) renderList(); });
   }, 250);
 }
+// ---------------------------------------------------------------- every address seen
+// The host list finds hosts. An address that no host on the map exchanged traffic with (both ends
+// outside, a probe nothing answered, a NAT or X-Forwarded-For address, an IPS alert end) is still
+// in the run's address index (normalized/addresses.parquet): the page carries it when it is small
+// (D.addresses.rows), else Cyber Terrain Prioritization searches it (<meta name="ctp-addresses">).
+// An IP-shaped search lists the matching addresses with how their sessions ended; a click opens
+// the address's card. They are listed, not drawn, so a big report's map stays as it is.
+const ADDR = D.addresses || null;
+const ADDR_URL = (() => { const m = document.querySelector('meta[name="ctp-addresses"]'); return m ? m.content : null; })();
+const ADDR_ROLE = {src: 'source', dst: 'destination', nat_src: 'NAT source', nat_dst: 'NAT destination',
+  xff: 'X-Forwarded-For', alert_src: 'IPS alert source', alert_dst: 'IPS alert target',
+  gp_public: 'GlobalProtect public address', gp_private: 'GlobalProtect assigned address', log: 'address in a log line'};
+const LOG_ROLES = new Set(['gp_public', 'gp_private', 'log']);
+const ADDR_SHOWN = 50;
+const addrRows = ADDR && ADDR.rows ? ADDR.rows.map(r => Object.fromEntries(ADDR.cols.map((c, i) => [c, r[i]]))) : null;
+let addrWide = {q: '', st: '', list: [], more: false}, addrTimer = 0;
+function addrSummary(rows) {
+  const by = new Map();
+  for (const r of rows) {
+    let a = by.get(r.ip);
+    if (!a) by.set(r.ip, a = {ip: r.ip, sessions: 0, answered: 0, refused: 0, denied: 0, no_reply: 0, alerts: 0, events: 0, roles: new Set(), peers: new Set(), first: null, last: null});
+    for (const k of ['sessions', 'answered', 'refused', 'denied', 'no_reply', 'alerts', 'events']) a[k] += r[k] || 0;
+    a.roles.add(r.role); if (r.role !== 'log' && r.peer && r.peer !== 'GLOBALPROTECT') a.peers.add(r.peer);
+    if (r.first && (!a.first || r.first < a.first)) a.first = r.first;
+    if (r.last && (!a.last || r.last > a.last)) a.last = r.last;
+  }
+  return [...by.values()].map(a => ({...a, roles: [...a.roles].sort(), peers: a.peers.size}))
+    .sort((x, y) => (y.sessions + y.alerts + y.events) - (x.sessions + x.alerts + x.events) || x.ip.localeCompare(y.ip));
+}
+// how the address's sessions ended, as short coloured counts
+function outcomeChips(a) {
+  const chip = (n, cls, label) => n ? `<span class="oc ${cls}">${n.toLocaleString()} ${label}</span>` : '';
+  return chip(a.answered, 'ans', 'answered') + chip(a.refused, 'ref', 'refused') + chip(a.denied, 'den', 'denied') +
+    chip(a.no_reply, 'nor', 'no reply') + chip(a.alerts, 'alr', 'IPS alert' + (a.alerts === 1 ? '' : 's')) +
+    chip(a.events, 'evt', 'log line' + (a.events === 1 ? '' : 's'));
+}
+function addrMatches(q, m) {
+  if (addrRows) {
+    const all = addrSummary(addrRows.filter(r => m(String(r.ip).toLowerCase())));
+    return {st: 'done', list: all.slice(0, 200), more: all.length > 200};
+  }
+  if (!ADDR_URL) return {st: ADDR ? 'big' : 'none', list: [], more: false};
+  if (addrWide.q !== q) {
+    addrWide = {q, st: 'loading', list: [], more: false};
+    clearTimeout(addrTimer);
+    addrTimer = setTimeout(() => {
+      fetch(ADDR_URL + 'addrs/' + encodeURIComponent(q), {credentials: 'include', cache: 'no-store'})
+        .then(r => r.ok ? r.json() : r.text().then(t => Promise.reject(new Error(t.slice(0, 160) || 'HTTP ' + r.status))))
+        .then(res => { if (addrWide.q === q) { addrWide.list = res.addresses || []; addrWide.more = !!res.more; addrWide.st = 'done'; } })
+        .catch(err => { if (addrWide.q === q) addrWide.st = 'error: ' + ((err && err.message) || err); })
+        .then(() => { if (addrWide.q === q && $('search').value.trim().toLowerCase() === q) renderList(); });
+    }, 250);
+  }
+  return addrWide;
+}
+function addrSection(q, m) {
+  if (COMBINED || !ADDR) return '';
+  const res = addrMatches(q, m);
+  const head = `<div class="addr-head" role="heading" aria-level="3">Every address seen in the traffic</div>`;
+  if (res.st === 'loading') return head + '<div class="hnote" role="status">Searching every address in Cyber Terrain Prioritization…</div>';
+  if (res.st.startsWith('error: ')) return head + `<div class="hnote">Cyber Terrain Prioritization could not search the addresses: ${esc(res.st.slice(7))}</div>`;
+  if (res.st === 'big') return head + `<div class="hnote">This run saw ${ADDR.addresses.toLocaleString()} addresses, too many to carry in this page. Open this report in Cyber Terrain Prioritization (Open report) to search them all.</div>`;
+  if (!res.list.length) return head + '<div class="hnote">No address in any logged column matches.</div>';
+  return head + res.list.slice(0, ADDR_SHOWN).map(a =>
+    `<div class="hrow arow" role="listitem" tabindex="0" data-addr="${esc(a.ip)}"><span class="nm">${esc(shown(a.ip))}` +
+    (D.focus[a.ip] ? ' <span class="net-badge" title="Also a host on the map">HOST</span>' : '') +
+    `<br><span class="ocs">${outcomeChips(a)}</span>` +
+    `<br><span class="ip">${esc(a.roles.map(r => ADDR_ROLE[r] || r).join(', '))}${a.peers ? ` · with ${a.peers.toLocaleString()} address${a.peers === 1 ? '' : 'es'}` : ''}</span></span></div>`).join('') +
+    (res.list.length > ADDR_SHOWN || res.more ? `<div class="hnote">Showing the ${ADDR_SHOWN} busiest matches; type more of the address to narrow it.</div>` : '');
+}
+function addrCard(ip, rows, total) {
+  const a = addrSummary(rows)[0] || {sessions: 0, answered: 0, refused: 0, denied: 0, no_reply: 0, alerts: 0, events: 0, roles: [], peers: 0};
+  const when = t => t ? esc(t.slice(0, 19).replace('T', ' ')) : '?';
+  const peer = p => D.focus[p] ? `<button type="button" class="linkish" data-go="${esc(p)}">${esc(shown(p))}</button>` : esc(shown(p));
+  return `<h2>${esc(shown(ip))}</h2><div class="ipline">Everywhere this address was logged: any column, any log type</div>` +
+    (D.focus[ip] ? `<p style="margin:10px 0 0"><button type="button" data-go="${esc(ip)}">Open its host card</button></p>` : '') +
+    `<div class="stats"><div class="stat red"><b>${(a.sessions || a.events).toLocaleString()}</b><span>${a.sessions || !a.events ? 'sessions' : 'log lines'}</span></div>` +
+    `<div class="stat pink"><b>${a.peers.toLocaleString()}</b><span>other addresses</span></div></div>` +
+    `<p class="ocs">${outcomeChips(a) || 'Nothing counted.'}</p>` +
+    `<p class="direction-note">Answered: allowed and the other side replied. Refused: the host reset it. Denied: a firewall or IPS stopped it. No reply: allowed, but nothing came back.</p>` +
+    `<h3>Seen as</h3>` + rows.map(r => LOG_ROLES.has(r.role) ?
+      `<div class="fd"><b>${esc(ADDR_ROLE[r.role])}</b> ${r.role === 'log' ? 'of type ' + esc(r.peer || 'unrecognized') :
+        (r.peer && r.peer !== 'GLOBALPROTECT' ? (r.role === 'gp_public' ? '· assigned ' : '· public ') + peer(r.peer) : '')}` +
+      `<div class="meta">${outcomeChips(r)}<br>${when(r.first)} to ${when(r.last)} UTC` +
+      `${r.example ? `<code class="cmdline">${esc(r.example)}</code>` : ''}</div></div>` :
+      `<div class="fd"><b>${esc(ADDR_ROLE[r.role] || r.role)}</b> ${r.role === 'src' || r.role === 'alert_src' || r.role === 'nat_src' || r.role === 'xff' ? '→' : '←'} ${peer(r.peer)}` +
+      `<div class="meta">${r.sessions ? r.sessions.toLocaleString() + ' session' + (r.sessions === 1 ? '' : 's') + ' · ' : ''}${outcomeChips(r)}` +
+      `${r.ports && r.ports.length ? '<br>destination port' + (r.ports.length === 1 ? ' ' : 's ') + esc(r.ports.join(', ')) : ''}` +
+      `<br>${when(r.first)} to ${when(r.last)} UTC</div></div>`).join('') +
+    (total > rows.length ? `<div class="note">The ${rows.length.toLocaleString()} busiest of ${total.toLocaleString()} rows are shown.</div>` : '') +
+    `<div class="note">NAT and X-Forwarded-For rows are sessions the firewall logged under other addresses; the arrow points from the session's source side to its destination side.</div>`;
+}
+function openAddress(ip) {
+  const p = $('panel');
+  if (addrRows) { const rows = addrRows.filter(r => r.ip === ip); p.innerHTML = addrCard(ip, rows, rows.length); p.hidden = false; p.scrollTop = 0; return; }
+  if (!ADDR_URL) return;
+  p.innerHTML = `<h2>${esc(shown(ip))}</h2><div class="hnote" role="status">Loading from Cyber Terrain Prioritization…</div>`; p.hidden = false;
+  fetch(ADDR_URL + 'addr/' + encodeURIComponent(ip), {credentials: 'include', cache: 'no-store'})
+    .then(r => r.ok ? r.json() : r.text().then(t => Promise.reject(new Error(t.slice(0, 160) || 'HTTP ' + r.status))))
+    .then(res => { p.innerHTML = addrCard(ip, (res.rows || []).map(r => ({...r, ip})), res.total || 0); p.scrollTop = 0; })
+    .catch(err => { p.innerHTML = `<h2>${esc(shown(ip))}</h2><div class="hnote">Could not load this address: ${esc((err && err.message) || err)}</div>`; });
+}
 function renderList() {
   const q = $('search').value.trim().toLowerCase(), m = q ? ipMatcher(q) : null;
   trafficHit.clear();
@@ -1674,6 +1776,7 @@ function renderList() {
     return !!hit;
   });
   renderRows(rows, q);
+  if (m) $('hostlist').insertAdjacentHTML('beforeend', addrSection(q, m));
   if (m && trafficReady === null) $('hostlist').insertAdjacentHTML('beforeend', '<div class="hnote" role="status">Searching every host\'s traffic in this page…</div>');
   // lists cut on busy hosts: an address only in the cut part is found by Cyber Terrain Prioritization, or not at all from disk
   if (!m || COMBINED || !Object.values(D.focus).some(F => { const [a, p] = vfHost.counts(F); return a < F.attackers_total || p < F.peers_total; })) return;
@@ -1708,7 +1811,7 @@ function renderRows(rows, q) {
         `↔ ${h.k === 'atk' ? 'N/S' : 'E/W'} ${esc(h.ip)}${h.more ? ' +' + h.more : ''}</span>`)(trafficHit.get(id)) : '') + '</span>' +
       (d.ev ? `<span class="tag ${d.ev}">${d.ev === 'likely' ? 'LIKELY' : 'LEAD'}</span>` : '') + '</div>';
   };
-  if (!rows.length) { $('hostlist').innerHTML = `<div class="hrow">${iocOnly ? 'No IOC hosts match' : 'No match'}</div>`; return; }
+  if (!rows.length) { $('hostlist').innerHTML = `<div class="hrow">${iocOnly ? 'No IOC hosts match' : 'No host matches'}</div>`; return; }
   if (!groupByNet) { $('hostlist').innerHTML = rows.map(rowHtml).join(''); return; }
   // one collapsible group per subnet (per network on the all-networks map), riskiest first (likely
   // compromises, then P1 hosts, IOC hosts, size); hosts inside keep the priority order; a search or a
@@ -1866,16 +1969,19 @@ if (COMBINED) {
 }
 $('hostlist').addEventListener('click', e => {
   const g = e.target.closest('.hghead'); if (g) { toggleNet(g.dataset.net); return; }
-  const r = e.target.closest('.hrow[data-id]'); if (r) { openFromList(r.dataset.id); }
+  const r = e.target.closest('.hrow[data-id]'); if (r) { openFromList(r.dataset.id); return; }
+  const a = e.target.closest('.hrow[data-addr]'); if (a) openAddress(a.dataset.addr);
 });
 $('hostlist').addEventListener('keydown', e => {
   if (e.key !== 'Enter' && e.key !== ' ') return;
   const g = e.target.closest('.hghead');
   if (g) { e.preventDefault(); const k = g.dataset.net; toggleNet(k); const h = [...document.querySelectorAll('.hghead')].find(x => x.dataset.net === k); if (h) h.focus(); return; }
-  const r = e.target.closest('.hrow[data-id]'); if (r && e.key === 'Enter') { openFromList(r.dataset.id); }
+  const r = e.target.closest('.hrow[data-id]'); if (r && e.key === 'Enter') { openFromList(r.dataset.id); return; }
+  const a = e.target.closest('.hrow[data-addr]'); if (a && e.key === 'Enter') openAddress(a.dataset.addr);
 });
 $('search').addEventListener('input', renderList);
-$('search').addEventListener('keydown', e => { if (e.key === 'Enter') { const r = document.querySelector('.hrow[data-id]'); if (r) openFromList(r.dataset.id); } });
+$('search').addEventListener('keydown', e => { if (e.key === 'Enter') { const r = document.querySelector('.hrow[data-id]'); if (r) openFromList(r.dataset.id);
+  else { const a = document.querySelector('.hrow[data-addr]'); if (a) openAddress(a.dataset.addr); } } });
 
 const panelLists = {
   atk: {query: '', sort: 'priority', expanded: false, page: 0},
