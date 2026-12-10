@@ -64,7 +64,8 @@ ADDRESS_ROLES = {"src": "source", "dst": "destination", "nat_src": "NAT source",
                  "pre_nat_dst": "destination as logged, before NAT",
                  "xff": "X-Forwarded-For", "alert_src": "IPS alert source", "alert_dst": "IPS alert target",
                  "gp_public": "GlobalProtect public address", "gp_private": "GlobalProtect assigned address",
-                 "log": "address in a log line"}
+                 "log": "address in a log line", "event_src": "source of a logged event",
+                 "event_dst": "target of a logged event"}
 ADDRESS_PORTS = 20         # destination ports kept per row
 
 
@@ -458,6 +459,20 @@ class Store:
                        {zero}, CAST(0 AS BIGINT) AS alerts,
                        CAST([] AS INTEGER[]), min(ts), max(ts), count(*), min(line)
                 FROM {seen} WHERE field NOT IN ('nat_src', 'nat_dst', 'pre_nat_dst', 'xff') GROUP BY ALL""")
+        # addresses in the other records the readers keep (Zeek dns/http/ssl/ssh... logs, F5 CGNAT and
+        # admin events, Linux logins, CloudTrail callers): counted as events, with the streams named
+        evs = [f"SELECT ts, stream, nullif(src_ip, '') AS src_ip, nullif(dst_ip, '') AS dst_ip "
+               f"FROM read_parquet('{_q(os.path.join(self.dir, name, '*.parquet'))}', union_by_name = true)"
+               for name in ("zeek_events", "host_events", "cloud_events")
+               if _has_parquet(os.path.join(self.dir, name))]
+        if evs:
+            ev = "(SELECT make_timestamp(ts) AS ts, stream, src_ip, dst_ip FROM (" + " UNION ALL ".join(evs) + "))"
+            for ip, other, role in (("src_ip", "dst_ip", "event_src"), ("dst_ip", "src_ip", "event_dst")):
+                sql.append(f"""
+                    SELECT {ip}, '{role}', coalesce({other}, stream), {zero}, CAST(0 AS BIGINT) AS alerts,
+                           CAST([] AS INTEGER[]), min(ts), max(ts), count(*), string_agg(DISTINCT stream, ', ' ORDER BY stream)
+                    FROM {ev} WHERE {ip} IS NOT NULL AND {ip} IS DISTINCT FROM {other}
+                    GROUP BY {ip}, coalesce({other}, stream)""")
         alerts = [(t.src_ip, t.dst_ip, t.dst_port, naive(t.ts), bool(t.blocked)) for t in threats
                   if t.src_ip and t.dst_ip and t.src_ip != t.dst_ip]
         self.insert_rows("addr_alerts", {"src_ip": "VARCHAR", "dst_ip": "VARCHAR", "dst_port": "INTEGER",

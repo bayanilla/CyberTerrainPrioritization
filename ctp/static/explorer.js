@@ -1670,7 +1670,9 @@ const ADDR = D.addresses || null;
 const ADDR_URL = (() => { const m = document.querySelector('meta[name="ctp-addresses"]'); return m ? m.content : null; })();
 const ADDR_ROLE = {src: 'source', dst: 'destination', nat_src: 'NAT source', nat_dst: 'NAT destination', pre_nat_dst: 'public address before NAT',
   xff: 'X-Forwarded-For', alert_src: 'IPS alert source', alert_dst: 'IPS alert target',
-  gp_public: 'GlobalProtect public address', gp_private: 'GlobalProtect assigned address', log: 'address in a log line'};
+  gp_public: 'GlobalProtect public address', gp_private: 'GlobalProtect assigned address', log: 'address in a log line',
+  event_src: 'source of a logged event', event_dst: 'target of a logged event'};
+const EVENT_ROLES = new Set(['event_src', 'event_dst']);
 const LOG_ROLES = new Set(['gp_public', 'gp_private', 'log']);
 const ADDR_SHOWN = 50;
 const addrRows = ADDR && ADDR.rows ? ADDR.rows.map(r => Object.fromEntries(ADDR.cols.map((c, i) => [c, r[i]]))) : null;
@@ -1681,7 +1683,7 @@ function addrSummary(rows) {
     let a = by.get(r.ip);
     if (!a) by.set(r.ip, a = {ip: r.ip, sessions: 0, answered: 0, refused: 0, denied: 0, no_reply: 0, alerts: 0, events: 0, roles: new Set(), peers: new Set(), first: null, last: null});
     for (const k of ['sessions', 'answered', 'refused', 'denied', 'no_reply', 'alerts', 'events']) a[k] += r[k] || 0;
-    a.roles.add(r.role); if (r.role !== 'log' && r.peer && r.peer !== 'GLOBALPROTECT') a.peers.add(r.peer);
+    a.roles.add(r.role); if (r.role !== 'log' && r.peer && /[.:]/.test(r.peer)) a.peers.add(r.peer);
     if (r.first && (!a.first || r.first < a.first)) a.first = r.first;
     if (r.last && (!a.last || r.last > a.last)) a.last = r.last;
   }
@@ -1693,7 +1695,7 @@ function outcomeChips(a) {
   const chip = (n, cls, label) => n ? `<span class="oc ${cls}">${n.toLocaleString()} ${label}</span>` : '';
   return chip(a.answered, 'ans', 'answered') + chip(a.refused, 'ref', 'refused') + chip(a.denied, 'den', 'denied') +
     chip(a.no_reply, 'nor', 'no reply') + chip(a.alerts, 'alr', 'IPS alert' + (a.alerts === 1 ? '' : 's')) +
-    chip(a.events, 'evt', 'log line' + (a.events === 1 ? '' : 's'));
+    chip(a.events, 'evt', 'logged event' + (a.events === 1 ? '' : 's'));
 }
 function addrMatches(q, m) {
   if (addrRows) {
@@ -1735,11 +1737,14 @@ function addrCard(ip, rows, total) {
   const peer = p => D.focus[p] ? `<button type="button" class="linkish" data-go="${esc(p)}">${esc(shown(p))}</button>` : esc(shown(p));
   return `<h2>${esc(shown(ip))}</h2><div class="ipline">Everywhere this address was logged: any column, any log type</div>` +
     (D.focus[ip] ? `<p style="margin:10px 0 0"><button type="button" data-go="${esc(ip)}">Open its host card</button></p>` : '') +
-    `<div class="stats"><div class="stat red"><b>${(a.sessions || a.events).toLocaleString()}</b><span>${a.sessions || !a.events ? 'sessions' : 'log lines'}</span></div>` +
+    `<div class="stats"><div class="stat red"><b>${(a.sessions || a.events).toLocaleString()}</b><span>${a.sessions || !a.events ? 'sessions' : 'logged events'}</span></div>` +
     `<div class="stat pink"><b>${a.peers.toLocaleString()}</b><span>other addresses</span></div></div>` +
     `<p class="ocs">${outcomeChips(a) || 'Nothing counted.'}</p>` +
     `<p class="direction-note">Answered: allowed and the other side replied. Refused: the host reset it. Denied: a firewall or IPS stopped it. No reply: allowed, but nothing came back.</p>` +
-    `<h3>Seen as</h3>` + rows.map(r => LOG_ROLES.has(r.role) ?
+    `<h3>Seen as</h3>` + rows.map(r => EVENT_ROLES.has(r.role) ?
+      `<div class="fd"><b>${esc(ADDR_ROLE[r.role])}</b> ${r.role === 'event_src' ? '→' : '←'} ${/[.:]/.test(r.peer || '') ? peer(r.peer) : 'no other address'}` +
+      `<div class="meta">${outcomeChips(r)} in ${esc(r.example || 'logs')}<br>${when(r.first)} to ${when(r.last)} UTC</div></div>` :
+      LOG_ROLES.has(r.role) ?
       `<div class="fd"><b>${esc(ADDR_ROLE[r.role])}</b> ${r.role === 'log' ? 'of type ' + esc(r.peer || 'unrecognized') :
         (r.peer && r.peer !== 'GLOBALPROTECT' ? (r.role === 'gp_public' ? '· assigned ' : '· public ') + peer(r.peer) : '')}` +
       `<div class="meta">${outcomeChips(r)}<br>${when(r.first)} to ${when(r.last)} UTC` +

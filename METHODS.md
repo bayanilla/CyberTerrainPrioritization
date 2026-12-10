@@ -127,7 +127,7 @@ scan of the firewall's own public address; a probe of an internal address that n
 NAT or X-Forwarded-For address; an address only in a GlobalProtect, System or other non-traffic
 line) is still kept: `normalized/addresses.parquet` has one row per address, the column or log it
 was in (source, destination, NAT source/destination, X-Forwarded-For, IPS alert source/target,
-GlobalProtect public/assigned address, address in a log line), and the address on the other end
+GlobalProtect public/assigned address, address in a log line, source or target of a logged event: Zeek dns/http/ssl/ssh and other logs, F5 CGNAT and admin events, Linux logins, CloudTrail callers), and the address on the other end
 (or the log type), with sessions counted by outcome: answered (allowed and the other side
 replied), refused (the host reset it), denied (a firewall or IPS stopped it) and no reply
 (allowed, but nothing came back), IPS alerts, log lines with one example line, destination ports
