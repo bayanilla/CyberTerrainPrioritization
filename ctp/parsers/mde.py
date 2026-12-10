@@ -41,8 +41,9 @@ import os
 import re
 from datetime import datetime, timezone
 
-from ..schema import Flow, ParseStats, ZeekEvent
+from ..schema import AddressSeen, Flow, ParseStats, ZeekEvent
 from ._util import clean_ip, clean_port, open_text, text
+from .paloalto import LINE_KEPT, log_addresses
 
 # ActionType -> (direction, completed). Direction "out": the device (LocalIP) is the client.
 ACTIONS = {
@@ -330,7 +331,10 @@ def _network_event(row: dict, stats: ParseStats, join: _Join):
         return [(None, ZeekEvent(ts=ts, stream="mde_inspected", uid=uid, src_ip=local, dst_ip=remote, fields=fields))]
     if action not in ACTIONS:
         stats.drop(f"ActionType not a connection ({action_raw or 'empty'})")
-        return []
+        said = " ".join(str(fields.get(k, "")) for k in ("device", "action", "local_ip", "remote_ip", "remote_url"))
+        return [(None, AddressSeen(ts=ts, ip=ip, field="log", src_ip="", dst_ip="", dst_port=None, proto="",
+                                   log_type=f"MDE {action_raw or 'event'}", line=said[:LINE_KEPT]))
+                for ip in dict.fromkeys(x for x in (local, remote) if x)]
     if not local or not remote:
         stats.drop("connection with no local or remote address")
         return []
@@ -402,6 +406,8 @@ def parse(path: str, stats: ParseStats):
         else:
             other[kind] = other.get(kind, 0) + 1
             stats.drop("row from another Defender table")
+            # DeviceLogonEvents, DeviceEvents...: their addresses (a sign-in's RemoteIP) are indexed
+            yield from log_addresses(f"MDE {kind or 'row'}", json.dumps(row, default=str))
             continue
         for flow, event in got:
             if flow is not None:

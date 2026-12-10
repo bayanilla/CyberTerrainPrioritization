@@ -30,8 +30,10 @@ from datetime import datetime, timedelta, timezone
 
 from ..schema import Flow, ParseStats
 from ._util import clean_ip, clean_port, clean_proto, count, open_text, parse_ts
+from .paloalto import log_addresses
 
 # "_LS" marks a message from a logical system; AppTrack (application tracking) sends its own session messages.
+LOG_TAG = re.compile(r"\b(?:RT_|IDP_|UI_|SSHD_|KMD_|AUTHD_)[A-Z0-9_]+")
 EVENT = re.compile(r"(RT_FLOW|APPTRACK)_SESSION_(CREATE|CLOSE|DENY|VOL_UPDATE|ROUTE_UPDATE)(?:_LS)?\b")
 APPTRACK_RANK = {"CLOSE": 3, "VOL_UPDATE": 2, "CREATE": 1, "ROUTE_UPDATE": 1}
 SD_PAIR = re.compile(r'([a-z0-9][a-z0-9\-]*)=["“”]([^"“”]*)["“”]')
@@ -172,6 +174,9 @@ def parse(path: str, stats: ParseStats):
                 if line.strip():
                     stats.read += 1
                     stats.drop("not an RT_FLOW session message")
+                    # RT_SCREEN / RT_IDP attack detections, RT_UTM, sign-ins...: addresses indexed
+                    tags = LOG_TAG.findall(line.split("[", 1)[0]) or LOG_TAG.findall(line)
+                    yield from log_addresses(f"Juniper {tags[-1]}" if tags else "unrecognized", line)
                 continue
             stats.read += 1
             family, kind = m.group(1), m.group(2)

@@ -52,6 +52,7 @@ import re
 from ..schema import Flow, ParseStats, ThreatEvent, ZeekEvent
 from ._util import clean_ip, clean_port, clean_proto, count, open_text, parse_ts
 from .juniper import syslog_time, unwrap
+from .paloalto import log_addresses
 
 # "%ASA-6-302013:", "%ASA-session-5-106100:" (logging class tag), "%ASA-3-430005 " (no colon seen in the wild)
 MSG = re.compile(r"%(?:ASA|FTD|FWSM|PIX|NGIPS)-(?:[a-z]+-)?\d-(\d{6}):?\s*(.*)")
@@ -285,6 +286,7 @@ def parse(path: str, stats: ParseStats):
             m = MSG.search(line)
             if not m:
                 stats.drop("not a Cisco firewall message")
+                yield from log_addresses("unrecognized", line)
                 continue
             msg_id, text = m.group(1), m.group(2)
             r = REPEATED.match(text)
@@ -391,14 +393,19 @@ def parse(path: str, stats: ParseStats):
                 continue
             elif msg_id in SKIP:
                 stats.drop(f"Cisco message {msg_id}: {SKIP[msg_id]}")
+                yield from log_addresses(f"Cisco {msg_id}", line)
                 continue
             elif msg_id.startswith("106") or msg_id in ("313004", "313009", "710003", "710005"):
                 flow = _deny(msg_id, text, ts)
             else:
+                # VPN, AnyConnect, sign-in and other messages: not connections, but their addresses
+                # (a remote user's public address, a failed sign-in's source) are indexed
                 stats.drop(f"Cisco message {msg_id} (not a connection message)")
+                yield from log_addresses(f"Cisco {msg_id}", line)
                 continue
             if flow is None:
                 stats.drop(f"Cisco message {msg_id} not in the documented form")
+                yield from log_addresses(f"Cisco {msg_id}", line)
                 continue
             if ts is None and flow.ts is None:
                 stats.note("some messages had no syslog time (kept, untimed)")
