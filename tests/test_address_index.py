@@ -105,8 +105,10 @@ class AddressIndexTests(unittest.TestCase):
         self.assertEqual((nr["no_reply"], nr["answered"]), (1, 0))
 
     def test_nat_and_xff_columns_are_read(self):
-        for ip, role, peer in (("10.0.5.5", "nat_dst", "203.0.113.3"), ("203.0.113.6", "xff", "10.0.5.6"),
-                               ("203.0.113.16", "xff", "10.0.5.6"), ("10.0.7.7", "nat_dst", "10.1.1.20"),
+        for ip, role, peer in (("10.0.5.5", "dst", "203.0.113.3"), ("198.51.100.11", "pre_nat_dst", "203.0.113.3"),
+                               ("203.0.113.6", "xff", "10.0.5.6"),
+                               ("203.0.113.16", "xff", "10.0.5.6"), ("10.0.7.7", "dst", "10.1.1.20"),
+                               ("198.51.100.30", "pre_nat_dst", "10.1.1.20"),
                                ("198.51.100.10", "nat_src", "203.0.113.1")):
             rows, _ = address_rows(self.path, ip)
             self.assertIn((role, peer), {(r["role"], r["peer"]) for r in rows}, ip)
@@ -123,6 +125,36 @@ class AddressIndexTests(unittest.TestCase):
         self.assertIn(("log", "SYSTEM"), roles("198.51.100.77"))
         self.assertIn(("log", "USERID"), roles("203.0.113.31"))
         self.assertEqual(self.found("203.0.113.21")["events"], 1)
+
+    def test_bays_real_line_lands_on_the_nat_destination(self):
+        # PAN-OS 11 syslog with a host name prefix: inbound to a published server, logged before NAT
+        line = ("Nov 26 17:16:52 ip-10-21-3-231.us-gov-west-1.compute.internal  1,2026/11/26 17:16:52,007955000199477,"
+                "TRAFFIC,end,2818,2026/11/26 17:16:52,29.48.229.121,140.24.80.122,29.48.229.121,10.21.7.122,wgu.edu,,,"
+                "ssl,vsys1,DMZ,Internal,ethernet1/1,ethernet1/2,Splunk-West,2026/11/26 17:16:52,5253072,1,48560,443,48560,"
+                "443,0x40041c,tcp,allow,8989,2858,6131,30,2026/11/26 17:16:34,0,edu,,7710440205975511315,0x0,Singapore,"
+                "United States,,16,14,tcp-fin,416,0,0,0,,PA-FW-AZ-a,from-policy,,,0,,0,,N/A,0,0,0,0,"
+                "2e3dd3b8-0847-4b02-b70f-42c2ab8eda23,0,0" + "," * 35 + "2026-11-26T17:16:52.548+00:00,,,encrypted-tunnel,"
+                "networking,browser-based,4,\"used-by-malware,able-to-transfer-file\",,ssl,no,no,0,NonProxyTraffic,,0,0,0\n")
+        from ctp.parsers import detect, paloalto
+        from ctp.schema import Flow, ParseStats
+        path = os.path.join(self.tmp, "real.log")
+        with open(path, "w") as fh:
+            fh.write(line)
+        self.assertEqual(detect(path), "paloalto")
+        recs = list(paloalto.parse(path, ParseStats(file="real.log", fmt="paloalto")))
+        flow = recs[0]
+        self.assertIsInstance(flow, Flow)
+        self.assertEqual((flow.src_ip, flow.dst_ip, flow.src_port, flow.dst_port, flow.proto, flow.action),
+                         ("29.48.229.121", "10.21.7.122", 48560, 443, "tcp", "allow"))
+        self.assertEqual((flow.bytes_out, flow.bytes_in, flow.established), (2858, 6131, True))
+        self.assertEqual(flow.ts.isoformat(), "2026-11-26T17:16:34+00:00")
+        self.assertEqual([(a.field, a.ip) for a in recs[1:]], [("pre_nat_dst", "140.24.80.122")])
+
+    def test_nat_destination_is_the_host_and_shows_its_public_address(self):
+        page = os.path.join(os.path.dirname(os.path.dirname(self.path)), "explorer.html")
+        nodes = {n["id"]: n for n in explore.read_data(open(page).read())["nodes"]}
+        self.assertEqual(nodes["10.0.5.5"].get("pub"), ["198.51.100.11"])
+        self.assertEqual(nodes["10.0.7.7"].get("pub"), ["198.51.100.30"])
 
     def test_ranges_and_prefixes(self):
         ips = {h["ip"] for h in address_search(self.path, "203.0.113.0/24")[0]}

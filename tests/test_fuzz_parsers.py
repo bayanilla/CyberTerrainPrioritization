@@ -152,7 +152,7 @@ def check_record(tc, r):
         json.dumps(r.fields, default=str)                   # normalized copies write these as JSON
     elif isinstance(r, AddressSeen):                        # a NAT / XFF address or one in a log line
         tc.assertTrue(_ip_ok(r.ip) and r.ip, f"bad ip {r.ip!r}")
-        tc.assertIn(r.field, ("nat_src", "nat_dst", "xff", "gp_public", "gp_private", "log"))
+        tc.assertIn(r.field, ("nat_src", "nat_dst", "pre_nat_dst", "xff", "gp_public", "gp_private", "log"))
         tc.assertTrue(all(ip == "" or _ip_ok(ip) for ip in (r.src_ip, r.dst_ip)))
         tc.assertTrue(_port_ok(r.dst_port), f"bad dst_port {r.dst_port!r}")
         tc.assertIn(r.action, ACTIONS)

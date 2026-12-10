@@ -191,6 +191,7 @@ def build(res: dict, ds, cfg: Config | None = None, cap: int | None | str = "set
     net = _Net(cfg.internal_nets)
     telemetry_only = not res["summary"].get("vulnerability_data_available", True)
     store = ds.flow_store()
+    published = store.published_as()
     scanned = [h["host"] for h in res["hosts"]]
 
     def ext(ip):
@@ -312,6 +313,8 @@ def build(res: dict, ds, cfg: Config | None = None, cap: int | None | str = "set
                      "observed": h is not None,
                      "subnet": _subnet(ip), "sev": SEV.get(worst, ""), "pri": (h or {}).get("priority", ""),
                      "score": (h or {}).get("max_score", 0), "ev": ev, "os": (h or {}).get("os", "") or ""}
+        if ip in published:                          # the public addresses NAT'd to this host
+            nodes[ip]["pub"] = published[ip]
         if netmap and netmap.index(ip) is not None:
             nodes[ip]["net"] = netmap.index(ip)
         return nodes[ip]

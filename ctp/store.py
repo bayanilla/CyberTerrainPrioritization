@@ -61,6 +61,7 @@ OUTCOME_SQL = {
 }
 # One row per (address, the column it was logged in, the address on the other end):
 ADDRESS_ROLES = {"src": "source", "dst": "destination", "nat_src": "NAT source", "nat_dst": "NAT destination",
+                 "pre_nat_dst": "destination as logged, before NAT",
                  "xff": "X-Forwarded-For", "alert_src": "IPS alert source", "alert_dst": "IPS alert target",
                  "gp_public": "GlobalProtect public address", "gp_private": "GlobalProtect assigned address",
                  "log": "address in a log line"}
@@ -448,15 +449,15 @@ class Store:
                     f"log_type, line, make_timestamp(ts_us) AS ts "
                     f"FROM read_parquet('{_q(os.path.join(sdir, '*.parquet'))}', union_by_name = true))")
             sql.append(f"""
-                SELECT ip, field, CASE field WHEN 'nat_dst' THEN src_ip ELSE dst_ip END AS peer, {agg}
-                FROM {seen} WHERE field IN ('nat_src', 'nat_dst', 'xff') GROUP BY ALL""")
+                SELECT ip, field, CASE WHEN field IN ('nat_dst', 'pre_nat_dst') THEN src_ip ELSE dst_ip END AS peer, {agg}
+                FROM {seen} WHERE field IN ('nat_src', 'nat_dst', 'pre_nat_dst', 'xff') GROUP BY ALL""")
             # log lines that are not sessions: counted as events, the peer is the other GlobalProtect
             # address or the log type, and one line is kept as an example
             sql.append(f"""
                 SELECT ip, field, CASE WHEN field = 'log' OR coalesce(src_ip, '') = '' THEN log_type ELSE src_ip END,
                        {zero}, CAST(0 AS BIGINT) AS alerts,
                        CAST([] AS INTEGER[]), min(ts), max(ts), count(*), min(line)
-                FROM {seen} WHERE field NOT IN ('nat_src', 'nat_dst', 'xff') GROUP BY ALL""")
+                FROM {seen} WHERE field NOT IN ('nat_src', 'nat_dst', 'pre_nat_dst', 'xff') GROUP BY ALL""")
         alerts = [(t.src_ip, t.dst_ip, t.dst_port, naive(t.ts), bool(t.blocked)) for t in threats
                   if t.src_ip and t.dst_ip and t.src_ip != t.dst_ip]
         self.insert_rows("addr_alerts", {"src_ip": "VARCHAR", "dst_ip": "VARCHAR", "dst_port": "INTEGER",
@@ -472,6 +473,20 @@ class Store:
             TO '{_q(path)}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 100000)""")
         self.con.execute("DROP TABLE IF EXISTS addr_alerts")
         return int(self.con.execute(f"SELECT count(*) FROM read_parquet('{_q(path)}')").fetchone()[0])
+
+    def published_as(self, limit: int = 4) -> dict[str, list[str]]:
+        """Destination NAT seen by the firewall: each translated-to address with the public
+        addresses it was logged under (at most ``limit``, busiest first)."""
+        sdir = os.path.join(self.dir, SIGHTINGS_DIR)
+        if not _has_parquet(sdir):
+            return {}
+        out: dict[str, list[str]] = {}
+        for host, ip in self.con.execute(f"""
+                SELECT dst_ip, ip FROM read_parquet('{_q(os.path.join(sdir, '*.parquet'))}', union_by_name = true)
+                WHERE field = 'pre_nat_dst' GROUP BY ALL ORDER BY dst_ip, count(*) DESC, ip""").fetchall():
+            if len(out.setdefault(host, [])) < limit:
+                out[host].append(ip)
+        return out
 
     def flow_span(self) -> tuple[int, datetime | None, datetime | None]:
         """(timed flows between two addresses, first, last)."""
