@@ -135,6 +135,12 @@ and first/last seen. The Explorer's search lists the matching addresses under th
 an address's card on a click; they are listed, not drawn. A page carries the index when it has at
 most 25,000 rows (`CTP_EXPLORER_ADDRESS_ROWS`); a larger one is searched through the upload server.
 
+Lines the other readers keep but cannot read as traffic are indexed the same way, by pattern, with
+their message type: Cisco ASA/FTD messages other than connection build/teardown/deny (VPN, AAA,
+threat detection), Juniper messages other than RT_FLOW sessions (RT_SCREEN, RT_IDP, sign-ins),
+Suricata event types other than alert and flow (dns, http, tls, anomaly...; DNS answers included),
+Defender DeviceNetworkEvents ActionTypes that are not connections, and rows of other Defender tables.
+
 ### Hosts and scanners
 
 An internal address counts as a host when it started a session or answered one (the session

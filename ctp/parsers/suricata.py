@@ -5,6 +5,7 @@ import json
 
 from ..schema import Flow, ParseStats, ThreatEvent
 from ._util import clean_ip, clean_port, clean_proto, count, obj, open_text, parse_ts, text
+from .paloalto import log_addresses
 
 
 def parse(path: str, stats: ParseStats):
@@ -24,6 +25,7 @@ def parse(path: str, stats: ParseStats):
             kind = text(ev.get("event_type"))
             if kind not in ("alert", "flow"):
                 stats.drop(f"{kind} events not used")
+                yield from log_addresses(f"Suricata {kind or 'event'}", line)    # dns, http, tls, ssh...
                 continue
             src, dst = clean_ip(ev.get("src_ip")), clean_ip(ev.get("dest_ip"))
             if not src or not dst:
