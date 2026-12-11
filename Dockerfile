@@ -24,7 +24,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH=/usr/local/zeek/bin:$PATH
 # Debian security fixes released since the Zeek image was built (the release workflow's Grype scan
 # stops on HIGH or CRITICAL findings that have a fix). Build time only; nothing is fetched at run time.
-RUN apt-get update \
+# BuildKit reuses a cached RUN layer while its command text is the same, so without a new value here
+# a cached layer keeps old packages forever. CI passes the date and Release its run id; a local
+# `docker build` with no value keeps using the cache (pass --build-arg SECURITY_UPDATES=$(date +%F)).
+ARG SECURITY_UPDATES=
+RUN echo "Debian security updates: ${SECURITY_UPDATES:-cached}" \
+ && apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends upgrade \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
 COPY --from=deps /deps /opt/ctp/deps
