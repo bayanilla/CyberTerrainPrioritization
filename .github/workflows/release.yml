@@ -92,6 +92,9 @@ jobs:
           push: false
           tags: ctp:scan
           cache-from: type=gha
+          # A new value every run, so the Debian security update layer is never an old cached one.
+          # The multi-arch build below passes the same value and reuses this amd64 layer as scanned.
+          build-args: SECURITY_UPDATES=release-${{ github.run_id }}
       - uses: anchore/scan-action/download-grype@v6
         id: grype
       - name: Scan for known vulnerabilities (fails on HIGH or CRITICAL with a fix available)
@@ -119,6 +122,7 @@ jobs:
           pull: true
           push: ${{ startsWith(github.ref, 'refs/tags/v') }}
           tags: ${{ steps.meta.outputs.tags }}
+          build-args: SECURITY_UPDATES=release-${{ github.run_id }}
           labels: ${{ steps.meta.outputs.labels }}
           sbom: true              # package list stored with the image on ghcr.io
           provenance: mode=max    # how, where and from which commit it was built
